@@ -34,6 +34,7 @@ let cooldownMap = {};
 let lastUnknownNotif = 0;
 let targetNisnForPhoto = null;
 let isSendingSheets = false;
+let isAutoIndexingFaces = false;
 
 // State QR / Barcode
 let cacheSiswa = {};
@@ -255,6 +256,10 @@ async function syncMasterFromAppsScript(showFeedback = false) {
     await populateKelasDropdownById('selectKelasData');
     await updateCounters();
     await rebuildFaceMatcher();
+
+    if (activeMode === 'face' && modelLoaded) {
+      autoIndexFacesFromGitHub();
+    }
 
     if (showFeedback) {
       await showPopup({
@@ -856,7 +861,7 @@ async function stopQrScanner() {
 }
 
 // =========================================
-// 8. ENGINE FACE-ID
+// 8. ENGINE FACE-ID & KONVERSI OTOMATIS FOTO GITHUB
 // =========================================
 async function loadModels() {
   const statusEl = document.getElementById('statusModel');
@@ -874,6 +879,9 @@ async function loadModels() {
     modelLoaded = true;
     if (statusEl) statusEl.textContent = 'Model AI Siap ✓';
     await rebuildFaceMatcher();
+    if (activeMode === 'face') {
+      autoIndexFacesFromGitHub();
+    }
   } catch (err) {
     if (statusEl) statusEl.textContent = 'Gagal muat model (cek internet)';
   }
@@ -889,6 +897,92 @@ async function rebuildFaceMatcher() {
     }
   }
   faceMatcher = labeled.length > 0 ? new faceapi.FaceMatcher(labeled, 0.55) : null;
+}
+
+function loadImageElement(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Gagal muat: ' + src));
+    img.src = src;
+  });
+}
+
+async function autoIndexFacesFromGitHub() {
+  if (isAutoIndexingFaces || !modelLoaded || !db) return;
+  isAutoIndexingFaces = true;
+
+  const statusEl = document.getElementById('statusModel');
+  try {
+    const allSiswa = await getAllSiswaIDB();
+    const pending = allSiswa.filter((s) => {
+      const kelas = String(s.kelas || '').trim().toUpperCase();
+      const hasDesc = Array.isArray(s.descriptor) && s.descriptor.length === 128;
+      return FOTO_CONFIG.kelasBinaan.has(kelas) && !hasDesc;
+    });
+
+    if (pending.length === 0) {
+      if (statusEl) statusEl.textContent = 'Model AI Siap ✓';
+      return;
+    }
+
+    let berhasil = 0;
+    for (let i = 0; i < pending.length; i++) {
+      if (activeMode !== 'face') break;
+
+      const siswa = pending[i];
+      const nisn = String(siswa.nisn || '').trim();
+      if (!nisn) continue;
+
+      if (statusEl) {
+        statusEl.textContent = `Menyiapkan wajah (${i + 1}/${pending.length})...`;
+      }
+
+      const urls = [
+        `${FOTO_CONFIG.folder}/${nisn}.jpg`,
+        `${FOTO_CONFIG.folder}/${nisn}.png`
+      ];
+
+      let img = null;
+      for (const url of urls) {
+        try {
+          img = await loadImageElement(url);
+          break;
+        } catch (e) {}
+      }
+      if (!img) continue;
+
+      try {
+        const detection = await faceapi
+          .detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.4 }))
+          .withFaceLandmarks()
+          .withFaceDescriptor();
+
+        if (detection) {
+          siswa.descriptor = Array.from(detection.descriptor);
+          await saveSiswaIDB(siswa);
+          berhasil++;
+        }
+      } catch (e) {}
+    }
+
+    if (berhasil > 0) {
+      await rebuildFaceMatcher();
+      const modalData = document.getElementById('modalData');
+      if (modalData && !modalData.classList.contains('hidden')) {
+        await renderSiswaData();
+      }
+    }
+
+    if (statusEl) {
+      statusEl.textContent = berhasil > 0
+        ? `Model AI Siap ✓ (+${berhasil} wajah)`
+        : 'Model AI Siap ✓';
+    }
+  } finally {
+    isAutoIndexingFaces = false;
+  }
 }
 
 async function loadCameraList() {
@@ -1110,7 +1204,11 @@ async function applyModeUI(mode) {
 
     await stopQrScanner();
     await loadCameraList();
-    if (!modelLoaded) loadModels().then(() => syncMasterFromAppsScript(false));
+    if (!modelLoaded) {
+      loadModels().then(() => syncMasterFromAppsScript(false));
+    } else {
+      autoIndexFacesFromGitHub();
+    }
     setStatus('Mode FACE-ID aktif. Tekan Start Scanning.');
   } else {
     if (subtitle) subtitle.textContent = '(BARCODE)';
@@ -1581,13 +1679,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   await applyModeUI(activeMode);
 
-  // Sakelar QR <-> Face-ID
   document.getElementById('btnSwitchMode').addEventListener('click', async () => {
     const nextMode = activeMode === 'qr' ? 'face' : 'qr';
     await applyModeUI(nextMode);
   });
 
-  // Sinkron master di latar belakang
   syncMasterFromAppsScript(false);
 
   document.getElementById('selectKegiatan').addEventListener('change', () => {
@@ -1623,7 +1719,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   });
 
-  // Modal 1: Input Manual
   document.getElementById('btnOpenManual').addEventListener('click', async () => {
     document.getElementById('selectKegiatanGrid').value = getKegiatanAktif();
     await populateKelasDropdownById('selectKelasGrid', '-- Pilih Kelas --');
@@ -1650,7 +1745,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     await showPopup({ title: 'Berhasil Disimpan!', message: `${checkedRadios.length} data absen baru masuk ke antrean.`, type: 'success', okText: 'Oke' });
   });
 
-  // Modal 2: DATA
   document.getElementById('btnData').addEventListener('click', async () => {
     await populateKelasDropdownById('selectKelasData');
     await renderSiswaData();
@@ -1658,13 +1752,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
   document.getElementById('selectKelasData').addEventListener('change', renderSiswaData);
 
-  // Modal 3: Belum
   document.getElementById('btnBelum').addEventListener('click', async () => {
     await renderBelum();
     document.getElementById('modalBelum').classList.remove('hidden');
   });
 
-  // Modal 4: Rekap
   document.getElementById('btnRekap').addEventListener('click', async () => {
     await populateKelasDropdownById('selectKelasRekap');
     document.getElementById('searchRekap').value = '';
@@ -1674,7 +1766,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('selectKelasRekap').addEventListener('change', renderRekap);
   document.getElementById('searchRekap').addEventListener('input', renderRekap);
 
-  // Modal 7: Lihat Rekapan
   document.getElementById('btnLihatRekapan').addEventListener('click', async () => {
     await populateKelasDropdownById('selectKelasRekapan', '-- Pilih Kelas --');
     const kelasHome = getKelasHomeAktif();
@@ -1686,12 +1777,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('selectKelasRekapan').addEventListener('change', renderTabelRekapanPopup);
   document.getElementById('selectKegiatanRekapan').addEventListener('change', renderTabelRekapanPopup);
 
-  // Tutup modal
   document.querySelectorAll('[data-close]').forEach((btn) => {
     btn.addEventListener('click', () => document.getElementById(btn.dataset.close).classList.add('hidden'));
   });
 
-  // Tambah siswa manual
   document.getElementById('formAddSiswa').addEventListener('submit', async (e) => {
     e.preventDefault();
     const nisn = document.getElementById('inputNisn').value.trim();
@@ -1712,7 +1801,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     await showPopup({ title: 'Berhasil Ditambahkan!', message: `Siswa ${nama} (${kelas}) tersimpan.`, type: 'success', okText: 'Oke' });
   });
 
-  // Edit siswa
   document.getElementById('formEditSiswa').addEventListener('submit', async (e) => {
     e.preventDefault();
     const nisn = document.getElementById('editSiswaNisn').value;
@@ -1734,7 +1822,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     await showPopup({ title: 'Data Diperbarui!', message: `Data ${nama} berhasil disimpan.`, type: 'success', okText: 'Oke' });
   });
 
-  // Edit status absen
   document.getElementById('formEditAbsen').addEventListener('submit', (e) => {
     e.preventDefault();
     const idx = Number(document.getElementById('editAbsenIndex').value);
@@ -1749,7 +1836,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     updateCounters();
   });
 
-  // Import CSV
   document.getElementById('csvInput').addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (!file) return;
@@ -1784,7 +1870,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     e.target.value = '';
   });
 
-  // Daftar wajah satu-satu
   document.getElementById('facePhotoInput').addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (!file || !targetNisnForPhoto) return;
@@ -1819,7 +1904,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
-  // Bulk import foto wajah
   document.getElementById('bulkFaceInput').addEventListener('change', async (e) => {
     const files = Array.from(e.target.files);
     if (files.length === 0) return;
@@ -1859,7 +1943,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     e.target.value = '';
   });
 
-  // Reset hari ini
   document.getElementById('btnClearAbsen').addEventListener('click', async () => {
     const yakin = await showPopup({
       title: 'Hapus Rekap Hari Ini?',
@@ -1877,7 +1960,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
-  // Backup JSON
   document.getElementById('btnBackupJson').addEventListener('click', async () => {
     const list = await getAllSiswaUnified();
     const blob = new Blob([JSON.stringify(list, null, 2)], { type: 'application/json' });
@@ -1889,7 +1971,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     URL.revokeObjectURL(url);
   });
 
-  // Restore JSON
   document.getElementById('restoreJsonInput').addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (!file) return;
