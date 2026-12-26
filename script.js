@@ -1,1066 +1,1917 @@
-(() => {
-  "use strict";
+// =========================================
+// 1. KONFIGURASI & REGISTRASI PWA
+// =========================================
+const MODEL_URL = 'https://justadudewhohacks.github.io/face-api.js/models';
+const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwuT9M10_LdHxmJ_3sxKy719NGw2cWW-7mwIm5ewZWtug-v1e2AyackI_vrUX0zfuJt9A/exec';
+const WEB_APP_URL = APPS_SCRIPT_URL;
 
-  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwuT9M10_LdHxmJ_3sxKy719NGw2cWW-7mwIm5ewZWtug-v1e2AyackI_vrUX0zfuJt9A/exec";
-  const AUTO_SEND_DELAY_MS = 10 * 60 * 1000;
+const DB_NAME = 'AbsenWajahDB';
+const DB_VERSION = 1;
+const STORE_SISWA = 'siswa';
+const STORAGE_ABSEN_KEY = 'absen_wajah_rekap_v2';
+const STORAGE_KEY_ANTREAN = 'absen_digital_antrean_v1';
+const STORAGE_KEY_HITUNG_SCAN = 'absen_digital_hitung_scan_v1';
+const STORAGE_KEY_MASTER_SISWA = 'absen_digital_master_siswa_v1';
+const STORAGE_KEY_REKAP_RIWAYAT = 'absen_digital_rekap_riwayat_v1';
+const STORAGE_MODE_KEY = 'absen_active_mode_v1';
+const AUTO_SEND_DELAY_MS = 10 * 60 * 1000; // 10 menit
 
-  const STORAGE_KEYS = {
-    MODE: "ABSEN_MODE_V1",
-    MASTER: "ABSEN_MASTER_SISWA_V1",
-    LOGS: "ABSEN_LOGS_V1",
-    QUEUE: "ABSEN_QUEUE_V1",
-    FACE_DB: "ABSEN_FACE_DB_V1",
-    EXTRA_SHEETS: "ABSEN_EXTRA_SHEETS_V1"
-  };
+const FOTO_CONFIG = {
+  folder: 'foto',
+  fallback: 'foto/default-gray.svg',
+  kelasBinaan: new Set(['XII B2'])
+};
 
-  const FOTO_CONFIG = {
-    folder: "foto",
-    fallback: "foto/default-gray.svg",
-    kelasBinaan: new Set(["XII B2"])
-  };
+let activeMode = (localStorage.getItem(STORAGE_MODE_KEY) === 'face') ? 'face' : 'qr';
 
-  const KEGIATAN_DEFAULT = [
-    "PIKET HARIAN",
-    "MATEMATIKA",
-    "SHALAT DZUHUR",
-    "SHALAT ASHAR",
-    "LITERASI"
-  ];
+// State Face-ID
+let db = null;
+let modelLoaded = false;
+let stream = null;
+let scanInterval = null;
+let faceMatcher = null;
+let cooldownMap = {};
+let lastUnknownNotif = 0;
+let targetNisnForPhoto = null;
+let isSendingSheets = false;
 
-  const SHEET_MAP_TOTAL = {
-    "PIKET HARIAN": "TOTALPiket",
-    "MATEMATIKA": "TOTALMtk",
-    "SHALAT DZUHUR": "TOTALShalatDzuhur",
-    "SHALAT ASHAR": "TOTALShalatAshar"
-  };
+// State QR / Barcode
+let cacheSiswa = {};
+let scanner = null;
+let isProcessingScan = false;
+let isSendingBatch = false;
+let kameraAktif = false;
+let qrObserver = null;
 
-  const state = {
-    mode: loadMode(),
-    master: loadJson(STORAGE_KEYS.MASTER, []),
-    logs: loadJson(STORAGE_KEYS.LOGS, []),
-    queue: loadJson(STORAGE_KEYS.QUEUE, []),
-    faceDb: loadJson(STORAGE_KEYS.FACE_DB, {}),
-    extraSheets: loadJson(STORAGE_KEYS.EXTRA_SHEETS, null),
-    scanning: false,
-    stream: null,
-    qrScanner: null,
-    faceLoopId: null,
-    faceModelsLoaded: false,
-    faceModelsLoading: false,
-    cooldownMap: new Map(),
-    toastTimer: null,
-    autoSendTimer: null,
-    autoSendTargetTime: null,
-    isSendingSheets: false
-  };
+// Timer Auto-Kirim 10 Menit (bersama)
+let autoSendInterval = null;
+let autoSendTargetTime = null;
+let popupScanTimer = null;
 
-  const el = {};
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  });
+}
 
-  function loadMode() {
-    const saved = localStorage.getItem(STORAGE_KEYS.MODE);
-    return saved === "face" ? "face" : "qr";
-  }
+function hideSplashScreen() {
+  const splash = document.getElementById('splash-screen');
+  if (!splash) return;
+  setTimeout(() => splash.classList.add('hide'), 750);
+}
 
-  function loadJson(key, fallback) {
-    try {
-      const raw = localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : fallback;
-    } catch {
-      return fallback;
+// =========================================
+// 1B. CUSTOM POP-UP CANTIK (PENGGANTI ALERT & CONFIRM)
+// =========================================
+function injectPopupStyles() {
+  if (document.getElementById('customPopupStyle')) return;
+  const style = document.createElement('style');
+  style.id = 'customPopupStyle';
+  style.textContent = `
+    .cp-overlay {
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55);
+      backdrop-filter: blur(4px); display: flex; align-items: center;
+      justify-content: center; z-index: 99999; padding: 16px;
+      animation: cpFadeIn 0.2s ease;
     }
-  }
-
-  function saveJson(key, value) {
-    try {
-      localStorage.setItem(key, JSON.stringify(value));
-    } catch (err) {
-      console.warn("Gagal simpan storage:", key, err);
+    .cp-box {
+      background: #ffffff; border-radius: 20px; width: 100%; max-width: 340px;
+      padding: 22px 20px 18px; text-align: center;
+      box-shadow: 0 20px 40px rgba(0,0,0,0.22);
+      animation: cpPop 0.22s cubic-bezier(.2,.9,.3,1.2);
+      font-family: system-ui, -apple-system, sans-serif;
     }
-  }
+    .cp-icon {
+      width: 56px; height: 56px; border-radius: 50%; margin: 0 auto 12px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 28px; font-weight: 800; color: #fff;
+    }
+    .cp-icon.info { background: linear-gradient(135deg, #0ea5e9, #2563eb); }
+    .cp-icon.success { background: linear-gradient(135deg, #22c55e, #16a34a); }
+    .cp-icon.warn { background: linear-gradient(135deg, #f43f5e, #dc2626); }
+    .cp-title { font-size: 1.08rem; font-weight: 800; color: #0f172a; margin: 0 0 8px; }
+    .cp-msg { font-size: 0.9rem; color: #475569; line-height: 1.48; margin: 0 0 18px; white-space: pre-line; text-align: center; }
+    .cp-btns { display: flex; gap: 10px; justify-content: center; }
+    .cp-btn {
+      flex: 1; border: none; border-radius: 12px; padding: 11px 14px;
+      font-size: 0.9rem; font-weight: 700; color: #fff; cursor: pointer;
+    }
+    .cp-btn-blue { background: linear-gradient(135deg, #2563eb, #1d4ed8); }
+    .cp-btn-red { background: linear-gradient(135deg, #ef4444, #dc2626); }
+    @keyframes cpFadeIn { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes cpPop { from { transform: scale(0.85); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+  `;
+  document.head.appendChild(style);
+}
 
-  function injectPopupStyles() {
-    if (document.getElementById("customPopupStyle")) return;
-    const style = document.createElement("style");
-    style.id = "customPopupStyle";
-    style.textContent = `
-      .cp-overlay {
-        position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55);
-        backdrop-filter: blur(4px); display: flex; align-items: center;
-        justify-content: center; z-index: 99999; padding: 16px;
-      }
-      .cp-box {
-        background: #ffffff; border-radius: 20px; width: 100%; max-width: 340px;
-        padding: 22px 20px 18px; text-align: center;
-        box-shadow: 0 20px 40px rgba(0,0,0,0.22);
-      }
-      .cp-icon {
-        width: 54px; height: 54px; border-radius: 50%; margin: 0 auto 12px;
-        display: flex; align-items: center; justify-content: center;
-        font-size: 26px; font-weight: 800; color: #fff;
-      }
-      .cp-icon.info { background: linear-gradient(135deg, #0ea5e9, #2563eb); }
-      .cp-icon.success { background: linear-gradient(135deg, #22c55e, #16a34a); }
-      .cp-icon.warn { background: linear-gradient(135deg, #f43f5e, #dc2626); }
-      .cp-title { font-size: 1.06rem; font-weight: 800; color: #0f172a; margin: 0 0 8px; }
-      .cp-msg { font-size: 0.9rem; color: #475569; line-height: 1.48; margin: 0 0 18px; white-space: pre-line; }
-      .cp-btns { display: flex; gap: 10px; justify-content: center; }
-      .cp-btn { flex: 1; border: none; border-radius: 12px; padding: 11px 14px; font-size: 0.9rem; font-weight: 700; color: #fff; cursor: pointer; }
-      .cp-btn-blue { background: linear-gradient(135deg, #2563eb, #1d4ed8); }
-      .cp-btn-red { background: linear-gradient(135deg, #ef4444, #dc2626); }
-    `;
-    document.head.appendChild(style);
-  }
+function showPopup({ title = 'Informasi', message = '', type = 'info', okText = 'Oke', cancelText = null }) {
+  injectPopupStyles();
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'cp-overlay';
+    const iconSymbol = type === 'success' ? '✓' : (type === 'warn' ? '!' : 'ℹ');
 
-  function showPopup({ title = "Informasi", message = "", type = "info", okText = "Oke", cancelText = null }) {
-    injectPopupStyles();
-    return new Promise((resolve) => {
-      const overlay = document.createElement("div");
-      overlay.className = "cp-overlay";
-      const iconSymbol = type === "success" ? "✓" : (type === "warn" ? "!" : "i");
-      overlay.innerHTML = `
-        <div class="cp-box">
-          <div class="cp-icon ${type}">${iconSymbol}</div>
-          <h3 class="cp-title">${title}</h3>
-          <p class="cp-msg">${message}</p>
-          <div class="cp-btns">
-            ${cancelText ? `<button type="button" class="cp-btn cp-btn-red" data-act="cancel">${cancelText}</button>` : ""}
-            <button type="button" class="cp-btn cp-btn-blue" data-act="ok">${okText}</button>
-          </div>
+    overlay.innerHTML = `
+      <div class="cp-box">
+        <div class="cp-icon ${type}">${iconSymbol}</div>
+        <h3 class="cp-title">${title}</h3>
+        <p class="cp-msg">${message}</p>
+        <div class="cp-btns">
+          ${cancelText ? `<button type="button" class="cp-btn cp-btn-red" data-act="cancel">${cancelText}</button>` : ''}
+          <button type="button" class="cp-btn cp-btn-blue" data-act="ok">${okText}</button>
         </div>
-      `;
-      document.body.appendChild(overlay);
-      const close = (val) => { overlay.remove(); resolve(val); };
-      overlay.querySelector('[data-act="ok"]').addEventListener("click", () => close(true));
-      const cancelBtn = overlay.querySelector('[data-act="cancel"]');
-      if (cancelBtn) cancelBtn.addEventListener("click", () => close(false));
-    });
-  }
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    const close = (val) => { overlay.remove(); resolve(val); };
+    overlay.querySelector('[data-act="ok"]').addEventListener('click', () => close(true));
+    const btnCancel = overlay.querySelector('[data-act="cancel"]');
+    if (btnCancel) btnCancel.addEventListener('click', () => close(false));
+  });
+}
 
-  function cacheDom() {
-    const ids = [
-      "splash-screen",
-      "btnSwitchMode", "switchModeIcon", "switchModeLabel", "modeSubtitle", "aiStatusBadge",
-      "selectKegiatan", "selectKelas", "btnInfo", "qrReaderContainer", "faceVideo", "faceOverlay",
-      "idlePlaceholder", "qrIdleGraphic", "faceIdleGraphic", "cameraSelect", "btnToggleScan",
-      "btnScanImage", "fileScanInput", "scanStatusBox", "btnInputManual", "btnKirimAntrean",
-      "btnOpenBelum", "btnOpenData", "btnOpenRekap",
-      "modalData", "modalRekap", "modalBelum", "modalManual",
-      "csvMasterInput", "faceBulkPanel", "faceBulkInput", "backupSectionTitle",
-      "btnDataLihatRekap", "btnDataExportExcel", "btnBackupJson", "btnRestoreJson", "restoreJsonInput",
-      "btnClearCache", "addSiswaNisn", "addSiswaNama", "addSiswaKelas", "btnAddSiswa",
-      "editDataKelasSelect", "editDataList",
-      "btnRekapExportExcel", "btnResetHariIni", "rekapKelasFilter", "rekapSearchInput", "rekapListContainer",
-      "belumMetaInfo", "belumListContainer",
-      "manualKegiatanSelect", "manualKelasSelect", "manualRowsContainer", "btnSimpanManualSemua",
-      "popupNotif", "notifFoto", "notifNama", "notifMeta"
-    ];
-    ids.forEach((id) => {
-      el[id] = document.getElementById(id);
-    });
-  }
-
-  function hideSplashScreen() {
-    const splash = el["splash-screen"];
-    if (!splash) return;
-    setTimeout(() => splash.classList.add("hide"), 900);
-  }
-
-  function todayIso() {
-    const d = new Date();
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
-    return `${y}-${m}-${day}`;
-  }
-
-  function nowTime() {
-    return new Date().toTimeString().slice(0, 8);
-  }
-
-  function bulanIndo(dateObj = new Date()) {
-    const list = [
-      "Januari", "Februari", "Maret", "April", "Mei", "Juni",
-      "Juli", "Agustus", "September", "Oktober", "November", "Desember"
-    ];
-    return list[dateObj.getMonth()];
-  }
-
-  function sanitizeSheetName(name, fallback = "SHEET") {
-    const cleaned = String(name || fallback).replace(/[\\/?*[\]:]/g, "").trim();
-    return (cleaned || fallback).slice(0, 31);
-  }
-
-  function toTotalSheetName(kegiatan) {
-    const upper = String(kegiatan || "").trim().toUpperCase();
-    if (SHEET_MAP_TOTAL[kegiatan]) return SHEET_MAP_TOTAL[kegiatan];
-    const compact = upper
-      .replace(/[^A-Z0-9]+/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .split("_")
-      .map((w) => w.charAt(0) + w.slice(1).toLowerCase())
-      .join("");
-    return sanitizeSheetName(`TOTAL${compact || "Kegiatan"}`, "TOTALKegiatan");
-  }
-
-  function getStudentFotoCandidates(student) {
-    const nisn = String(student?.nisn || "").trim();
-    const kelas = String(student?.kelas || "").trim().toUpperCase();
-    if (!nisn || !FOTO_CONFIG.kelasBinaan.has(kelas)) {
-      return [FOTO_CONFIG.fallback];
-    }
-    return [
-      `${FOTO_CONFIG.folder}/${nisn}.jpg`,
-      `${FOTO_CONFIG.folder}/${nisn}.png`,
-      FOTO_CONFIG.fallback
-    ];
-  }
-
-  function showToast(student, statusText, metode) {
-    const candidates = getStudentFotoCandidates(student);
-    let idx = 0;
-
-    el.notifFoto.onerror = () => {
-      idx += 1;
-      if (idx < candidates.length) {
-        el.notifFoto.src = candidates[idx];
-      } else {
-        el.notifFoto.onerror = null;
-        el.notifFoto.src = FOTO_CONFIG.fallback;
+// =========================================
+// 2. INDEXEDDB (FACE-ID) & MASTER LOKAL (QR)
+// =========================================
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = (e) => {
+      const database = e.target.result;
+      if (!database.objectStoreNames.contains(STORE_SISWA)) {
+        database.createObjectStore(STORE_SISWA, { keyPath: 'nisn' });
       }
     };
+    req.onsuccess = (e) => resolve(e.target.result);
+    req.onerror = (e) => reject(e.target.error);
+  });
+}
 
-    el.notifFoto.src = candidates[0];
-    el.notifNama.textContent = student?.nama || student?.nisn || "Siswa";
-    el.notifMeta.textContent = `${student?.kelas || "-"} • ${statusText} (${metode})`;
-    el.popupNotif.classList.remove("hidden");
+function getAllSiswaIDB() {
+  return new Promise((resolve, reject) => {
+    if (!db) return resolve([]);
+    const tx = db.transaction(STORE_SISWA, 'readonly');
+    const req = tx.objectStore(STORE_SISWA).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
 
-    clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => el.popupNotif.classList.add("hidden"), 2800);
-  }
+function saveSiswaIDB(siswa) {
+  return new Promise((resolve, reject) => {
+    if (!db) return resolve();
+    const tx = db.transaction(STORE_SISWA, 'readwrite');
+    const req = tx.objectStore(STORE_SISWA).put(siswa);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
 
-  function setStatus(msg) {
-    el.scanStatusBox.textContent = msg;
-  }
+function deleteSiswaIDB(nisn) {
+  return new Promise((resolve, reject) => {
+    if (!db) return resolve();
+    const tx = db.transaction(STORE_SISWA, 'readwrite');
+    const req = tx.objectStore(STORE_SISWA).delete(nisn);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
 
-  function stopAutoSendTimer() {
-    if (state.autoSendTimer) {
-      clearInterval(state.autoSendTimer);
-      state.autoSendTimer = null;
+function simpanMasterLokal() {
+  try {
+    localStorage.setItem(STORAGE_KEY_MASTER_SISWA, JSON.stringify(cacheSiswa));
+  } catch (e) {}
+}
+
+function muatMasterDariLokal() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_MASTER_SISWA);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') cacheSiswa = parsed;
     }
-    state.autoSendTargetTime = null;
+  } catch (e) {
+    cacheSiswa = {};
   }
+}
 
-  function startAutoSendTimer() {
-    stopAutoSendTimer();
-    if (!state.queue.length) return;
-    state.autoSendTargetTime = Date.now() + AUTO_SEND_DELAY_MS;
-    state.autoSendTimer = setInterval(() => {
-      if (Date.now() >= state.autoSendTargetTime) {
-        stopAutoSendTimer();
-        kirimKeAppsScript(true);
-      }
-    }, 1000);
+async function getAllSiswaUnified() {
+  if (activeMode === 'face') {
+    const list = await getAllSiswaIDB();
+    if (list.length > 0) return list;
   }
+  return Object.values(cacheSiswa).filter((s) => s && s.nisn);
+}
 
-  async function syncMasterFromAppsScript() {
-    if (!APPS_SCRIPT_URL) return;
-    try {
-      const res = await fetch(APPS_SCRIPT_URL, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify({ action: "getDaftarSiswa" })
-      });
-      const json = await res.json();
-      const serverList = Array.isArray(json.data) ? json.data : [];
-      if (!serverList.length) return;
+function getUniqueKelasListFromArray(siswaList) {
+  return [...new Set(
+    siswaList
+      .map((s) => String(s.kelas || '').trim().toUpperCase())
+      .filter((k) => k !== '')
+  )].sort();
+}
 
-      const oldMap = new Map(state.master.map((s) => [String(s.nisn).trim(), s]));
-      state.master = serverList
-        .filter((s) => s && s.nisn)
-        .map((s) => {
-          const nisn = String(s.nisn).trim();
-          const old = oldMap.get(nisn);
-          return {
-            nisn,
-            nama: String(s.nama || old?.nama || "").trim().toUpperCase(),
-            kelas: String(s.kelas || old?.kelas || "").trim().toUpperCase(),
-            jk: String(s.jk || old?.jk || "").trim().toUpperCase(),
-            agama: String(s.agama || old?.agama || "").trim().toUpperCase()
-          };
-        });
+async function panggilServer(payload) {
+  const res = await fetch(APPS_SCRIPT_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(payload)
+  });
+  return res.json();
+}
 
-      saveJson(STORAGE_KEYS.MASTER, state.master);
-      populateClassSelects();
-      refreshCounters();
-    } catch {}
-  }
+async function syncMasterFromAppsScript(showFeedback = false) {
+  try {
+    const json = await panggilServer({ action: 'getDaftarSiswa' });
+    const serverList = Array.isArray(json.data) ? json.data : [];
+    if (serverList.length === 0) return;
 
-  async function kirimKeAppsScript(isAuto = false) {
-    if (state.isSendingSheets) return;
-    if (!state.queue.length) {
-      if (!isAuto) {
-        await showPopup({ title: "Antrean Kosong", message: "Belum ada data absen baru untuk dikirim.", type: "info" });
-      }
-      return;
-    }
+    const existingIDB = await getAllSiswaIDB();
+    const existingMap = {};
+    existingIDB.forEach((s) => { existingMap[String(s.nisn).trim()] = s; });
 
-    if (!isAuto) {
-      const yakin = await showPopup({
-        title: "Kirim ke Google Sheets?",
-        message: `Kirim ${state.queue.length} data absen ke Google Sheets (HASIL ABSEN)?`,
-        type: "info",
-        okText: "Kirim",
-        cancelText: "Batal"
-      });
-      if (!yakin) return;
-    }
+    let count = 0;
+    for (const s of serverList) {
+      if (!s || !s.nisn) continue;
+      const nisn = String(s.nisn).trim();
+      const old = existingMap[nisn];
+      const nama = String(s.nama || (old && old.nama) || '').trim().toUpperCase();
+      const kelas = String(s.kelas || (old && old.kelas) || '').trim().toUpperCase();
+      const jk = String(s.jk || (old && old.jk) || '').trim().toUpperCase();
+      const agama = String(s.agama || (old && old.agama) || '').trim().toUpperCase();
 
-    stopAutoSendTimer();
-    state.isSendingSheets = true;
-    const prevLabel = el.btnKirimAntrean.textContent;
-    el.btnKirimAntrean.disabled = true;
-    el.btnKirimAntrean.textContent = "MENGIRIM...";
-    setStatus(isAuto ? "Auto-kirim ke Google Sheets..." : "Mengirim ke Google Sheets...");
-
-    const sorted = [...state.queue].sort((a, b) =>
-      `${a.tanggal || ""} ${a.jam || ""}`.localeCompare(`${b.tanggal || ""} ${b.jam || ""}`)
-    );
-
-    const perKegiatan = {};
-    sorted.forEach((a) => {
-      const keg = a.kegiatan || "PIKET HARIAN";
-      if (!perKegiatan[keg]) perKegiatan[keg] = [];
-      perKegiatan[keg].push({
-        nisn: String(a.nisn).trim(),
-        keterangan: String(a.status || "HADIR").toUpperCase(),
-        jam: String(a.jam || "").trim()
-      });
-    });
-
-    try {
-      const laporan = [];
-      for (const keg of Object.keys(perKegiatan)) {
-        const res = await fetch(APPS_SCRIPT_URL, {
-          method: "POST",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({
-            action: "simpanAbsenMassal",
-            payload: { kegiatan: keg, items: perKegiatan[keg] }
-          })
-        });
-        const result = await res.json();
-        laporan.push(`${keg}: ${result.message || result.status || "OK"}`);
-      }
-
-      state.queue = [];
-      saveJson(STORAGE_KEYS.QUEUE, state.queue);
-      refreshCounters();
-      setStatus("Terkirim ke Google Sheets ✓");
-
-      if (!isAuto) {
-        await showPopup({ title: "Berhasil Dikirim!", message: laporan.join("\n"), type: "success" });
-      }
-    } catch (err) {
-      setStatus("Gagal kirim ke Apps Script (antrean aman di HP).");
-      if (!isAuto) {
-        await showPopup({
-          title: "Gagal Mengirim",
-          message: `Antrean lokal tetap aman.\nDetail: ${err.message || err}`,
-          type: "warn"
+      cacheSiswa[nisn] = { nisn, nama, kelas, jk, agama };
+      if (db) {
+        await saveSiswaIDB({
+          nisn, nama, kelas, jk, agama,
+          descriptor: old ? old.descriptor : null
         });
       }
-    } finally {
-      state.isSendingSheets = false;
-      el.btnKirimAntrean.disabled = false;
-      el.btnKirimAntrean.textContent = prevLabel;
-      refreshCounters();
-    }
-  }
-
-  async function stopAllCameras(triggerTimer = false) {
-    state.scanning = false;
-    el.btnToggleScan.textContent = "Start Scanning";
-
-    if (state.faceLoopId) {
-      cancelAnimationFrame(state.faceLoopId);
-      state.faceLoopId = null;
+      count++;
     }
 
-    if (state.qrScanner && typeof state.qrScanner.stop === "function") {
-      try { await state.qrScanner.stop(); } catch {}
-      try { await state.qrScanner.clear(); } catch {}
-      state.qrScanner = null;
-    }
+    simpanMasterLokal();
+    await populateKelasHomeDropdown();
+    await populateKelasDropdownById('selectKelasData');
+    await updateCounters();
+    await rebuildFaceMatcher();
 
-    if (state.stream) {
-      state.stream.getTracks().forEach((t) => t.stop());
-      state.stream = null;
-    }
-
-    el.faceVideo.srcObject = null;
-    el.faceVideo.classList.add("hidden");
-    el.faceOverlay.classList.add("hidden");
-    el.qrReaderContainer.classList.add("hidden");
-    el.idlePlaceholder.classList.remove("hidden");
-
-    if (triggerTimer) startAutoSendTimer();
-  }
-
-  async function enumerateCameras(preferFacing) {
-    if (!navigator.mediaDevices?.enumerateDevices) return;
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const cams = devices.filter((d) => d.kind === "videoinput");
-      el.cameraSelect.innerHTML = "";
-      if (!cams.length) {
-        el.cameraSelect.innerHTML = `<option value="">Kamera tidak terdeteksi</option>`;
-        return;
-      }
-      cams.forEach((cam, idx) => {
-        const opt = document.createElement("option");
-        opt.value = cam.deviceId;
-        opt.textContent = cam.label || `camera ${idx}`;
-        el.cameraSelect.appendChild(opt);
+    if (showFeedback) {
+      await showPopup({
+        title: 'Sinkron Master Selesai',
+        message: `${count} data siswa disinkronkan dari Apps Script.`,
+        type: 'success',
+        okText: 'Oke'
       });
-      const target = cams.find((c) => {
-        const l = (c.label || "").toLowerCase();
-        return preferFacing === "front"
-          ? l.includes("front") || l.includes("user") || l.includes("depan")
-          : l.includes("back") || l.includes("environment") || l.includes("belakang");
+    }
+  } catch (err) {
+    if (showFeedback) {
+      await showPopup({
+        title: 'Gagal Tarik Data',
+        message: 'Tidak dapat terhubung ke Apps Script. Data lokal tetap dipakai.',
+        type: 'warn',
+        okText: 'Tutup'
       });
-      if (target) el.cameraSelect.value = target.deviceId;
-    } catch {}
-  }
-
-  async function ensureScript(src) {
-    if (document.querySelector(`script[src="${src}"]`)) return;
-    await new Promise((resolve, reject) => {
-      const s = document.createElement("script");
-      s.src = src;
-      s.async = true;
-      s.onload = resolve;
-      s.onerror = reject;
-      document.head.appendChild(s);
-    });
-  }
-
-  async function ensureFaceModelsLazy() {
-    if (state.faceModelsLoaded || state.faceModelsLoading) return;
-    state.faceModelsLoading = true;
-    el.aiStatusBadge.textContent = "Memuat model AI...";
-    el.aiStatusBadge.classList.remove("hidden");
-
-    try {
-      if (!window.faceapi) {
-        await ensureScript("https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js");
-      }
-      const modelUrl = "https://justadudewhohacks.github.io/face-api.js/models";
-      await Promise.all([
-        window.faceapi.nets.tinyFaceDetector.loadFromUri(modelUrl),
-        window.faceapi.nets.faceLandmark68Net.loadFromUri(modelUrl),
-        window.faceapi.nets.faceRecognitionNet.loadFromUri(modelUrl)
-      ]);
-      state.faceModelsLoaded = true;
-      el.aiStatusBadge.textContent = "Model AI siap";
-      setTimeout(() => el.aiStatusBadge.classList.add("hidden"), 2200);
-    } catch {
-      el.aiStatusBadge.textContent = "Model AI gagal dimuat";
-    } finally {
-      state.faceModelsLoading = false;
     }
   }
+}
 
-  async function applyMode(nextMode, { fromSwitch = false } = {}) {
-    if (fromSwitch) await stopAllCameras(false);
-    state.mode = nextMode === "face" ? "face" : "qr";
-    localStorage.setItem(STORAGE_KEYS.MODE, state.mode);
-    document.body.dataset.mode = state.mode;
-
-    const isFace = state.mode === "face";
-    el.modeSubtitle.textContent = isFace ? "(FACE ID)" : "(BARCODE)";
-    el.switchModeIcon.textContent = isFace ? "▦" : "☺";
-    el.switchModeLabel.textContent = isFace ? "QR" : "FACE-ID";
-
-    el.qrIdleGraphic.classList.toggle("hidden", isFace);
-    el.faceIdleGraphic.classList.toggle("hidden", !isFace);
-    el.faceBulkPanel.classList.toggle("hidden", !isFace);
-    el.backupSectionTitle.textContent = isFace
-      ? "3. Rekap Excel, Lihat Rekapan & Backup Wajah"
-      : "3. Rekap Excel, Lihat Rekapan & Backup Data";
-
-    await enumerateCameras(isFace ? "front" : "back");
-    if (isFace) ensureFaceModelsLazy();
-    else el.aiStatusBadge.classList.add("hidden");
+// =========================================
+// 3. HELPER, FOTO XII B2 & POPUP SAMA
+// =========================================
+function getarHP(pola) {
+  if ('vibrate' in navigator) {
+    try { navigator.vibrate(pola); } catch (e) {}
   }
+}
 
-  function findStudentByNisn(nisnRaw) {
-    const nisn = String(nisnRaw || "").trim();
-    return state.master.find((s) => String(s.nisn).trim() === nisn) || null;
+function getTodayKey() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function getKegiatanAktif() {
+  return document.getElementById('selectKegiatan').value;
+}
+
+function getKelasHomeAktif() {
+  return (document.getElementById('selectKelasHome').value || '').trim().toUpperCase();
+}
+
+function isKegiatanShalat(kegiatan) {
+  return kegiatan === 'SHALAT DZUHUR' || kegiatan === 'SHALAT ASHAR';
+}
+
+function isNonMuslim(siswa) {
+  const agama = String(siswa.agama || '').trim().toUpperCase();
+  return agama !== '' && agama !== 'ISLAM';
+}
+
+function getStatusListForKegiatan(kegiatan) {
+  const list = ['Hadir', 'Sakit', 'Izin', 'Alpa'];
+  if (kegiatan === 'PIKET HARIAN') list.push('Terlambat');
+  if (isKegiatanShalat(kegiatan)) list.push('Haid', 'Tidak shalat');
+  return list;
+}
+
+function setStatus(text, isWarn = false) {
+  const el = document.getElementById('statusBar');
+  if (!el) return;
+  el.textContent = text;
+  if (isWarn) el.classList.add('status-warn');
+  else el.classList.remove('status-warn');
+}
+
+function formatNamaBicara(nama) {
+  if (!nama) return '';
+  return String(nama).toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase()).trim();
+}
+
+function ucapkanTeks(teks) {
+  if (!teks || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(teks);
+    utter.lang = 'id-ID';
+    utter.rate = 0.98;
+    const voices = window.speechSynthesis.getVoices() || [];
+    const idVoice = voices.find((v) => v.lang && v.lang.toLowerCase().includes('id'));
+    if (idVoice) utter.voice = idVoice;
+    window.speechSynthesis.speak(utter);
+  } catch (e) {}
+}
+
+function getFotoCandidates(siswa) {
+  const nisn = String(siswa?.nisn || '').trim();
+  const kelas = String(siswa?.kelas || '').trim().toUpperCase();
+  if (!nisn || !FOTO_CONFIG.kelasBinaan.has(kelas)) {
+    return [FOTO_CONFIG.fallback];
   }
+  return [
+    `${FOTO_CONFIG.folder}/${nisn}.jpg`,
+    `${FOTO_CONFIG.folder}/${nisn}.png`,
+    FOTO_CONFIG.fallback
+  ];
+}
 
-  function recordAttendance(nisnRaw, status = "HADIR", kegiatanOverride = null, metodeOverride = null) {
-    const nisn = String(nisnRaw || "").trim();
-    if (!nisn) return false;
+function tampilkanPopupScan(nisn, pesan, isBerhasil, siswaOverride = null) {
+  const overlay = document.getElementById('popupScan');
+  const card = document.getElementById('popupCard');
+  const fotoWrap = document.getElementById('popupFotoWrap');
+  const namaEl = document.getElementById('popupNama');
+  const kelasEl = document.getElementById('popupKelas');
+  const statusEl = document.getElementById('popupStatus');
+  if (!overlay || !card || !fotoWrap) return;
 
-    const kegiatan = kegiatanOverride || el.selectKegiatan.value;
-    const metode = metodeOverride || (state.mode === "face" ? "FACE-ID" : "QR");
-    const tanggal = todayIso();
-    const jam = nowTime();
-    const bulan = bulanIndo();
+  const nisnBersih = String(nisn || '').trim();
+  const dataSiswa = siswaOverride || cacheSiswa[nisnBersih] || { nisn: nisnBersih, nama: '', kelas: '' };
 
-    const student = findStudentByNisn(nisn) || {
-      nisn,
-      nama: `NISN ${nisn}`,
-      kelas: el.selectKelas.value === "SEMUA" ? "-" : el.selectKelas.value
-    };
+  namaEl.textContent = dataSiswa.nama ? dataSiswa.nama : (`NISN: ${nisnBersih}`);
+  kelasEl.textContent = dataSiswa.kelas ? dataSiswa.kelas : '';
+  statusEl.textContent = pesan;
 
-    const dedupKey = `${tanggal}|${kegiatan}|${nisn}`;
-    const entry = {
-      dedupKey,
-      tanggal,
-      jam,
-      nisn: student.nisn,
-      nama: student.nama,
-      kelas: student.kelas,
-      kegiatan,
-      status,
-      bulan,
-      metode
-    };
+  if (isBerhasil) card.classList.remove('gagal');
+  else card.classList.add('gagal');
 
-    const idx = state.logs.findIndex((r) => r.dedupKey === dedupKey);
-    if (idx >= 0) state.logs[idx] = entry;
-    else state.logs.push(entry);
+  const candidates = getFotoCandidates({ ...dataSiswa, nisn: nisnBersih });
+  fotoWrap.innerHTML = '';
+  const img = document.createElement('img');
+  img.alt = `Foto ${nisnBersih}`;
+  let idx = 0;
 
-    const qIdx = state.queue.findIndex((q) => q.dedupKey === dedupKey);
-    if (qIdx >= 0) state.queue[qIdx] = entry;
-    else state.queue.push(entry);
-
-    saveJson(STORAGE_KEYS.LOGS, state.logs);
-    saveJson(STORAGE_KEYS.QUEUE, state.queue);
-
-    setStatus(`${student.nama} (${student.kelas}) • ${status}`);
-    showToast(student, status, metode);
-    refreshCounters();
-    return true;
-  }
-
-  async function startScanning() {
-    if (state.scanning) {
-      await stopAllCameras(true);
-      return;
+  img.onerror = () => {
+    idx += 1;
+    if (idx < candidates.length) {
+      img.src = candidates[idx];
+    } else {
+      img.onerror = null;
+      img.src = FOTO_CONFIG.fallback;
     }
+  };
+  img.src = candidates[0];
+  fotoWrap.appendChild(img);
 
-    stopAutoSendTimer();
-    const deviceId = el.cameraSelect.value || undefined;
-    el.idlePlaceholder.classList.add("hidden");
+  overlay.classList.add('show');
+  clearTimeout(popupScanTimer);
+  popupScanTimer = setTimeout(() => {
+    tutupPopupScan();
+  }, 2500);
+}
 
-    if (state.mode === "qr") {
-      try {
-        if (!window.Html5Qrcode) {
-          await ensureScript("https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js");
-        }
-        el.qrReaderContainer.classList.remove("hidden");
-        state.qrScanner = new window.Html5Qrcode("qrReaderContainer");
-        const cameraArg = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: "environment" };
-        await state.qrScanner.start(
-          cameraArg,
-          { fps: 10, qrbox: { width: 220, height: 220 } },
-          (decodedText) => {
-            const nisn = String(decodedText || "").trim();
-            const now = Date.now();
-            if ((state.cooldownMap.get(nisn) || 0) + 2500 > now) return;
-            state.cooldownMap.set(nisn, now);
-            recordAttendance(nisn, "HADIR", null, "QR");
-          },
-          () => {}
-        );
-        state.scanning = true;
-        el.btnToggleScan.textContent = "Stop Scanning";
-        setStatus("Kamera QR aktif...");
-      } catch (err) {
-        await stopAllCameras(false);
-        setStatus(`Gagal buka kamera QR: ${err?.message || "izin ditolak"}`);
-      }
-      return;
-    }
+function tutupPopupScan() {
+  const overlay = document.getElementById('popupScan');
+  if (overlay) overlay.classList.remove('show');
+}
 
-    await ensureFaceModelsLazy();
-    try {
-      const constraints = {
-        video: deviceId ? { deviceId: { exact: deviceId } } : { facingMode: "user" },
-        audio: false
+// =========================================
+// 4. ANTREAN OFFLINE & RIWAYAT REKAP LOKAL
+// =========================================
+function ambilAntrean() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_ANTREAN);
+    return raw ? JSON.parse(raw) : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function simpanAntrean(list) {
+  localStorage.setItem(STORAGE_KEY_ANTREAN, JSON.stringify(list));
+  updateCounters();
+}
+
+function getAllRekapData() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_REKAP_RIWAYAT);
+    if (raw) return JSON.parse(raw);
+    const legacy = localStorage.getItem(STORAGE_ABSEN_KEY);
+    return legacy ? JSON.parse(legacy) : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function getAbsenHariIni() {
+  const all = getAllRekapData();
+  const tgl = getTodayKey();
+  if (all[tgl] && Array.isArray(all[tgl])) return all[tgl];
+
+  return ambilAntrean()
+    .filter((a) => a.tanggal === tgl)
+    .map((a) => {
+      const s = cacheSiswa[a.nisn] || {};
+      return {
+        tanggal: a.tanggal,
+        jam: a.waktu || '',
+        nisn: a.nisn,
+        nama: s.nama || `NISN: ${a.nisn}`,
+        kelas: s.kelas || '',
+        kegiatan: a.kegiatan,
+        status: a.keterangan || 'HADIR'
       };
-      state.stream = await navigator.mediaDevices.getUserMedia(constraints);
-      el.faceVideo.srcObject = state.stream;
-      el.faceVideo.classList.remove("hidden");
-      el.faceOverlay.classList.remove("hidden");
-      await el.faceVideo.play();
+    });
+}
 
-      state.scanning = true;
-      el.btnToggleScan.textContent = "Stop Scanning";
-      setStatus("Kamera Face-ID aktif...");
-      runFaceLoop();
-    } catch (err) {
-      await stopAllCameras(false);
-      setStatus(`Gagal buka kamera Face-ID: ${err?.message || "izin ditolak"}`);
-    }
+function saveAbsenHariIni(list) {
+  const all = getAllRekapData();
+  all[getTodayKey()] = list;
+  localStorage.setItem(STORAGE_KEY_REKAP_RIWAYAT, JSON.stringify(all));
+  localStorage.setItem(STORAGE_ABSEN_KEY, JSON.stringify(all));
+}
+
+function cekSudahAbsen(nisn, kegiatan) {
+  const nisnStr = String(nisn).trim();
+  const tgl = getTodayKey();
+  const adaDiAntrean = ambilAntrean().some(
+    (item) => item.nisn === nisnStr && item.kegiatan === kegiatan && item.tanggal === tgl
+  );
+  if (adaDiAntrean) return true;
+  return getAbsenHariIni().some(
+    (item) => String(item.nisn).trim() === nisnStr && item.kegiatan === kegiatan
+  );
+}
+
+function catatAbsenUnified(siswaOrNisn, status = 'HADIR', kegiatanOverride = null, silent = false) {
+  const siswa = typeof siswaOrNisn === 'object' && siswaOrNisn !== null
+    ? siswaOrNisn
+    : (cacheSiswa[String(siswaOrNisn).trim()] || { nisn: String(siswaOrNisn).trim(), nama: `NISN: ${String(siswaOrNisn).trim()}`, kelas: '', jk: '', agama: '' });
+
+  const nisnStr = String(siswa.nisn).trim();
+  const kegiatan = kegiatanOverride || getKegiatanAktif();
+  const kelasHome = getKelasHomeAktif();
+  const kelasSiswa = String(siswa.kelas || '').trim().toUpperCase();
+
+  if (!silent && kelasHome !== '' && kelasSiswa && kelasSiswa !== kelasHome) {
+    const pesanTolak = `${siswa.nama || nisnStr} kamu bukan anggota ${kelasHome}`;
+    setStatus(pesanTolak, true);
+    getarHP([120, 60, 120]);
+    ucapkanTeks(`${formatNamaBicara(siswa.nama) || nisnStr} kamu bukan anggota ${kelasHome}`);
+    tampilkanPopupScan(nisnStr, pesanTolak, false, siswa);
+    if (activeMode === 'qr') jalankanEfek('boom');
+    return false;
   }
 
-  async function runFaceLoop() {
-    if (!state.scanning || state.mode !== "face") return;
-    if (state.faceModelsLoaded && window.faceapi && el.faceVideo.readyState >= 2) {
-      const labeledEntries = Object.entries(state.faceDb);
-      if (labeledEntries.length) {
-        try {
-          const det = await window.faceapi
-            .detectSingleFace(el.faceVideo, new window.faceapi.TinyFaceDetectorOptions())
-            .withFaceLandmarks()
-            .withFaceDescriptor();
-          if (det) {
-            let bestNisn = null;
-            let bestDist = 0.55;
-            for (const [nisn, descArr] of labeledEntries) {
-              const dist = window.faceapi.euclideanDistance(det.descriptor, new Float32Array(descArr));
-              if (dist < bestDist) { bestDist = dist; bestNisn = nisn; }
-            }
-            if (bestNisn) {
-              const now = Date.now();
-              if ((state.cooldownMap.get(bestNisn) || 0) + 3500 < now) {
-                state.cooldownMap.set(bestNisn, now);
-                recordAttendance(bestNisn, "HADIR", null, "FACE-ID");
-              }
+  if (isKegiatanShalat(kegiatan) && isNonMuslim(siswa)) {
+    if (!silent) setStatus(`${siswa.nama || nisnStr} (Non-Muslim) tidak wajib ${kegiatan}.`);
+    return false;
+  }
+
+  const statusUpper = String(status || 'HADIR').toUpperCase();
+  const tgl = getTodayKey();
+  const jam = new Date().toLocaleTimeString('id-ID', { hour12: false });
+
+  const antrean = ambilAntrean();
+  const idxAntre = antrean.findIndex((a) => a.nisn === nisnStr && a.kegiatan === kegiatan && a.tanggal === tgl);
+  if (idxAntre === -1) {
+    antrean.push({ nisn: nisnStr, kegiatan, keterangan: statusUpper, tanggal: tgl, waktu: jam });
+    simpanAntrean(antrean);
+  }
+
+  const rekapList = getAbsenHariIni();
+  const idxRekap = rekapList.findIndex((r) => String(r.nisn).trim() === nisnStr && r.kegiatan === kegiatan);
+  if (idxRekap === -1) {
+    rekapList.push({
+      tanggal: tgl,
+      jam,
+      nisn: nisnStr,
+      nama: siswa.nama || `NISN: ${nisnStr}`,
+      kelas: siswa.kelas || '',
+      kegiatan,
+      status: statusUpper
+    });
+    saveAbsenHariIni(rekapList);
+  }
+
+  updateCounters();
+  if (!silent) {
+    setStatus(`${statusUpper}: ${siswa.nama || nisnStr} (${siswa.kelas || '-'}) - ${kegiatan}`);
+  }
+  return true;
+}
+
+// =========================================
+// 5. EFEK ANIMASI (QR)
+// =========================================
+function bersihkanEfek() {
+  const lama = document.getElementById('fxLayer');
+  if (lama) lama.remove();
+}
+
+function jalankanEfek(jenis) {
+  if (!kameraAktif || activeMode !== 'qr') { bersihkanEfek(); return; }
+  bersihkanEfek();
+  const layer = document.createElement('div');
+  layer.id = 'fxLayer';
+  layer.className = 'fx-layer';
+  document.body.appendChild(layer);
+
+  if (jenis === 'petasan') {
+    const simbol = ['🎉', '🎊', '✨', '🎆', '🥳', '⭐'];
+    for (let i = 0; i < 18; i++) {
+      const el = document.createElement('span');
+      el.className = 'fx-confetti';
+      el.textContent = simbol[i % simbol.length];
+      el.style.left = (Math.random() * 94) + '%';
+      el.style.animationDuration = (2.2 + Math.random() * 2.0).toFixed(2) + 's';
+      el.style.animationDelay = (Math.random() * 2.5).toFixed(2) + 's';
+      layer.appendChild(el);
+    }
+  } else if (jenis === 'boom') {
+    const badge = document.createElement('div');
+    badge.className = 'fx-boom-badge';
+    badge.textContent = '💥 BOOM!';
+    layer.appendChild(badge);
+  } else if (jenis === 'api') {
+    const bg = document.createElement('div');
+    bg.className = 'fx-fire-bg';
+    layer.appendChild(bg);
+    for (let i = 0; i < 40; i++) {
+      const api = document.createElement('span');
+      api.className = 'fx-fire-emoji';
+      api.textContent = '🔥';
+      api.style.left = (Math.random() * 94) + '%';
+      api.style.top = (Math.random() * 94) + '%';
+      api.style.fontSize = (28 + Math.random() * 34).toFixed(0) + 'px';
+      api.style.animationDuration = (0.9 + Math.random() * 1.1).toFixed(2) + 's';
+      api.style.animationDelay = (Math.random() * 1.6).toFixed(2) + 's';
+      layer.appendChild(api);
+    }
+  }
+}
+
+function ambilDataHitungScan() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_HITUNG_SCAN);
+    return raw ? JSON.parse(raw) : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function tambahHitungScan(nisn, kegiatan) {
+  const data = ambilDataHitungScan();
+  const key = `${getTodayKey()}|${kegiatan}|${String(nisn).trim()}`;
+  const jumlahBaru = (data[key] || 1) + 1;
+  data[key] = jumlahBaru;
+  localStorage.setItem(STORAGE_KEY_HITUNG_SCAN, JSON.stringify(data));
+  return jumlahBaru;
+}
+
+// =========================================
+// 6. AUTO-KIRIM 10 MENIT & KIRIM KE SHEETS
+// =========================================
+function stopAutoSendTimer() {
+  if (autoSendInterval) {
+    clearInterval(autoSendInterval);
+    autoSendInterval = null;
+  }
+  autoSendTargetTime = null;
+  const badge = document.getElementById('countdownTimer');
+  if (badge) badge.classList.add('hidden');
+}
+
+function updateAutoSendUI() {
+  if (!autoSendTargetTime) return;
+  const badge = document.getElementById('countdownTimer');
+  if (!badge) return;
+
+  const sisaMs = autoSendTargetTime - Date.now();
+  if (sisaMs <= 0) {
+    stopAutoSendTimer();
+    kirimKeSheets(true);
+    return;
+  }
+  const totalDetik = Math.ceil(sisaMs / 1000);
+  const menit = String(Math.floor(totalDetik / 60)).padStart(2, '0');
+  const detik = String(totalDetik % 60).padStart(2, '0');
+  badge.textContent = `Auto-kirim: ${menit}:${detik}`;
+  badge.classList.remove('hidden');
+}
+
+function startAutoSendTimer() {
+  stopAutoSendTimer();
+  if (ambilAntrean().length === 0) return;
+  autoSendTargetTime = Date.now() + AUTO_SEND_DELAY_MS;
+  updateAutoSendUI();
+  autoSendInterval = setInterval(updateAutoSendUI, 1000);
+}
+
+async function kirimKeSheets(isAuto = false) {
+  if (isSendingBatch || isSendingSheets) return;
+  const antrean = ambilAntrean();
+
+  if (antrean.length === 0) {
+    if (!isAuto) {
+      await showPopup({
+        title: 'Belum Ada Antrean',
+        message: 'Tidak ada data antrean baru yang perlu dikirim ke Google Sheets.',
+        type: 'info',
+        okText: 'Oke'
+      });
+    }
+    return;
+  }
+
+  if (!isAuto) {
+    const jadi = await showPopup({
+      title: 'Kirim ke Google Sheets?',
+      message: `Kirim ${antrean.length} data absen dari antrean ke Google Sheets?\n\nData yang sudah ada tidak akan ganda.`,
+      type: 'info',
+      okText: 'Kirim',
+      cancelText: 'Batal'
+    });
+    if (!jadi) return;
+  }
+
+  stopAutoSendTimer();
+  isSendingBatch = true;
+  isSendingSheets = true;
+
+  const btn = document.getElementById('btnKirimSheets');
+  const textAsli = btn ? btn.textContent : 'KIRIM';
+  if (btn) { btn.disabled = true; btn.textContent = 'MENGIRIM...'; }
+  setStatus(isAuto ? 'Auto-kirim: mengirim antrean ke Sheets...' : 'Mengirim antrean ke Sheets...');
+
+  const perKegiatan = {};
+  antrean.forEach((item) => {
+    if (!perKegiatan[item.kegiatan]) perKegiatan[item.kegiatan] = [];
+    perKegiatan[item.kegiatan].push({
+      nisn: item.nisn,
+      keterangan: item.keterangan,
+      jam: item.waktu || ''
+    });
+  });
+
+  try {
+    for (const keg of Object.keys(perKegiatan)) {
+      await panggilServer({
+        action: 'simpanAbsenMassal',
+        payload: { kegiatan: keg, items: perKegiatan[keg] }
+      });
+    }
+    simpanAntrean([]);
+    localStorage.removeItem(STORAGE_KEY_HITUNG_SCAN);
+    setStatus(`BERHASIL! ${antrean.length} data terkirim ke Google Sheets ✓`);
+    getarHP([80, 50, 80]);
+    ucapkanTeks(`Berhasil mengirim ${antrean.length} data absen`);
+    if (!isAuto) {
+      await showPopup({
+        title: 'Berhasil Dikirim!',
+        message: `${antrean.length} data absen berhasil dikirim ke Google Sheets.`,
+        type: 'success',
+        okText: 'Oke'
+      });
+    }
+  } catch (err) {
+    setStatus('Belum ada sinyal (data tetap aman di HP).', true);
+    if (!isAuto) {
+      await showPopup({
+        title: 'Belum Terkirim',
+        message: 'Pastikan ada koneksi internet. Data tetap aman tersimpan di HP.',
+        type: 'warn',
+        okText: 'Tutup'
+      });
+    }
+    if (!kameraAktif && ambilAntrean().length > 0) startAutoSendTimer();
+  } finally {
+    isSendingBatch = false;
+    isSendingSheets = false;
+    if (btn) { btn.disabled = false; btn.textContent = textAsli; }
+  }
+}
+
+window.addEventListener('online', () => {
+  if (ambilAntrean().length > 0 && !isSendingBatch) {
+    setTimeout(() => {
+      if (ambilAntrean().length > 0 && !isSendingBatch) kirimKeSheets(true);
+    }, 2000);
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && autoSendTargetTime) updateAutoSendUI();
+});
+
+// =========================================
+// 7. ENGINE QR / BARCODE
+// =========================================
+function hapusTeksSelectCamera() {
+  const reader = document.getElementById('reader');
+  if (!reader) return;
+  const walker = document.createTreeWalker(reader, NodeFilter.SHOW_TEXT, null, false);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (node.parentElement && (node.parentElement.tagName === 'OPTION' || node.parentElement.tagName === 'SELECT')) continue;
+    if (/select camera/i.test(node.nodeValue)) node.nodeValue = '';
+  }
+}
+
+function pasangListenerTombolKamera() {
+  const btnStart = document.getElementById('html5-qrcode-button-camera-start');
+  const btnStop = document.getElementById('html5-qrcode-button-camera-stop');
+
+  if (btnStart && !btnStart.dataset.timerBound) {
+    btnStart.dataset.timerBound = '1';
+    btnStart.addEventListener('click', () => { kameraAktif = true; stopAutoSendTimer(); });
+  }
+  if (btnStop && !btnStop.dataset.timerBound) {
+    btnStop.dataset.timerBound = '1';
+    btnStop.addEventListener('click', () => { kameraAktif = false; bersihkanEfek(); startAutoSendTimer(); });
+  }
+}
+
+function onScanSuccess(decodedText) {
+  if (activeMode !== 'qr' || isProcessingScan) return;
+  isProcessingScan = true;
+  kameraAktif = true;
+  if (scanner) { try { scanner.pause(); } catch (e) {} }
+  stopAutoSendTimer();
+
+  const kegiatan = getKegiatanAktif();
+  const kelasHome = getKelasHomeAktif();
+  const nisnBersih = String(decodedText).trim();
+  const dataSiswa = cacheSiswa[nisnBersih];
+  const namaTampil = dataSiswa && dataSiswa.nama ? dataSiswa.nama : nisnBersih;
+  const namaBicara = dataSiswa && dataSiswa.nama ? formatNamaBicara(dataSiswa.nama) : '';
+  const kelasSiswa = dataSiswa ? String(dataSiswa.kelas || '').trim().toUpperCase() : '';
+
+  if (kelasHome !== '' && dataSiswa && kelasSiswa !== kelasHome) {
+    const pesanTolak = `${namaTampil} kamu bukan anggota ${kelasHome}`;
+    setStatus(pesanTolak, true);
+    getarHP([120, 60, 120]);
+    ucapkanTeks(`${namaBicara || nisnBersih} kamu bukan anggota ${kelasHome}`);
+    tampilkanPopupScan(nisnBersih, pesanTolak, false, dataSiswa);
+    jalankanEfek('boom');
+  } else if (cekSudahAbsen(nisnBersih, kegiatan)) {
+    const ke = tambahHitungScan(nisnBersih, kegiatan);
+    let pesanLayar = `SUDAH ABSEN (${ke}x) - ${kegiatan}`;
+    let teksSuara = '';
+    let jenisEfek = 'boom';
+
+    if (ke >= 2 && ke <= 5) {
+      pesanLayar = `STOP! Sudah Absen ${ke}x - ${kegiatan}`;
+      teksSuara = namaBicara ? `Stop, berhenti ${namaBicara}, kamu sudah absen ${ke} kali` : `Stop, berhenti, kamu sudah absen ${ke} kali`;
+      jenisEfek = 'boom';
+    } else if (ke >= 6) {
+      pesanLayar = `WOI! Sudah Absen ${ke}x - ${kegiatan}`;
+      teksSuara = namaBicara ? `Woi, ${namaBicara}, kamu sudah absen ${ke} kali` : `Woi, kamu sudah absen ${ke} kali`;
+      jenisEfek = 'api';
+    } else {
+      teksSuara = namaBicara ? `Sudah Absen ${namaBicara}` : 'Sudah Absen';
+    }
+
+    setStatus(pesanLayar, true);
+    getarHP([100, 80, 100]);
+    ucapkanTeks(teksSuara);
+    tampilkanPopupScan(nisnBersih, pesanLayar, false, dataSiswa);
+    jalankanEfek(jenisEfek);
+  } else {
+    catatAbsenUnified(dataSiswa || nisnBersih, 'HADIR', kegiatan, false);
+    const pesan = `TERSIMPAN LOKAL - ${kegiatan}`;
+    setStatus(pesan, false);
+    getarHP(150);
+    ucapkanTeks(namaBicara ? `${namaBicara} Berhasil Absen` : 'Berhasil Absen');
+    tampilkanPopupScan(nisnBersih, pesan, true, dataSiswa);
+    jalankanEfek('petasan');
+  }
+
+  setTimeout(() => {
+    tutupPopupScan();
+    isProcessingScan = false;
+    if (scanner && activeMode === 'qr') { try { scanner.resume(); } catch (e) {} }
+    setStatus('Menunggu hasil scan...', false);
+  }, 2500);
+}
+
+function startQrScanner() {
+  if (scanner || typeof Html5QrcodeScanner === 'undefined') return;
+  const readerEl = document.getElementById('reader');
+  if (!readerEl) return;
+
+  if (!qrObserver) {
+    qrObserver = new MutationObserver(() => {
+      hapusTeksSelectCamera();
+      pasangListenerTombolKamera();
+    });
+  }
+  qrObserver.observe(readerEl, { childList: true, subtree: true });
+
+  scanner = new Html5QrcodeScanner('reader', { fps: 10, qrbox: 250 });
+  scanner.render(onScanSuccess);
+  setTimeout(() => { hapusTeksSelectCamera(); pasangListenerTombolKamera(); }, 300);
+}
+
+async function stopQrScanner() {
+  kameraAktif = false;
+  bersihkanEfek();
+  if (qrObserver) {
+    try { qrObserver.disconnect(); } catch (e) {}
+  }
+  if (scanner) {
+    try { await scanner.clear(); } catch (e) {}
+    scanner = null;
+  }
+  const readerEl = document.getElementById('reader');
+  if (readerEl) readerEl.innerHTML = '';
+}
+
+// =========================================
+// 8. ENGINE FACE-ID
+// =========================================
+async function loadModels() {
+  const statusEl = document.getElementById('statusModel');
+  if (typeof faceapi === 'undefined') {
+    if (statusEl) statusEl.textContent = 'face-api.js belum termuat';
+    return;
+  }
+  try {
+    if (statusEl) statusEl.textContent = 'Memuat model AI...';
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+      faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+      faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+    ]);
+    modelLoaded = true;
+    if (statusEl) statusEl.textContent = 'Model AI Siap ✓';
+    await rebuildFaceMatcher();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = 'Gagal muat model (cek internet)';
+  }
+}
+
+async function rebuildFaceMatcher() {
+  if (typeof faceapi === 'undefined' || !modelLoaded) return;
+  const siswaList = await getAllSiswaIDB();
+  const labeled = [];
+  for (const s of siswaList) {
+    if (s.descriptor && s.descriptor.length === 128) {
+      labeled.push(new faceapi.LabeledFaceDescriptors(s.nisn, [new Float32Array(s.descriptor)]));
+    }
+  }
+  faceMatcher = labeled.length > 0 ? new faceapi.FaceMatcher(labeled, 0.55) : null;
+}
+
+async function loadCameraList() {
+  const select = document.getElementById('cameraSelect');
+  if (!select || !navigator.mediaDevices?.enumerateDevices) return;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const videoDevices = devices.filter((d) => d.kind === 'videoinput');
+    select.innerHTML = '';
+    if (videoDevices.length === 0) {
+      select.innerHTML = '<option value="user">Kamera Depan</option><option value="environment">Kamera Belakang</option>';
+      return;
+    }
+    videoDevices.forEach((device, idx) => {
+      const opt = document.createElement('option');
+      opt.value = device.deviceId;
+      opt.textContent = device.label || `camera ${idx + 1}`;
+      select.appendChild(opt);
+    });
+  } catch (err) {
+    select.innerHTML = '<option value="user">Kamera Depan</option><option value="environment">Kamera Belakang</option>';
+  }
+}
+
+async function startFaceCamera() {
+  if (!modelLoaded) {
+    await showPopup({
+      title: 'Tunggu Sebentar',
+      message: 'Model AI masih dimuat, tunggu sebentar ya.',
+      type: 'info',
+      okText: 'Oke'
+    });
+    return;
+  }
+
+  stopAutoSendTimer();
+  stopFaceCamera(false);
+
+  const selectVal = document.getElementById('cameraSelect').value;
+  const constraints = { video: true, audio: false };
+  if (selectVal === 'user' || selectVal === 'environment') {
+    constraints.video = { facingMode: selectVal };
+  } else if (selectVal) {
+    constraints.video = { deviceId: { exact: selectVal } };
+  }
+
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+    const video = document.getElementById('video');
+    video.srcObject = stream;
+
+    document.getElementById('cameraPlaceholder').classList.add('hidden');
+    document.getElementById('cameraContainer').classList.remove('hidden');
+    document.getElementById('btnStartScan').classList.add('hidden');
+    document.getElementById('btnStopScan').classList.remove('hidden');
+    setStatus(`Scanning wajah (${getKegiatanAktif()})...`);
+
+    video.onloadedmetadata = () => {
+      video.play();
+      loadCameraList();
+      startFaceScanningLoop();
+    };
+  } catch (err) {
+    await showPopup({
+      title: 'Kamera Tidak Dapat Diakses',
+      message: err.message,
+      type: 'warn',
+      okText: 'Tutup'
+    });
+  }
+}
+
+function stopFaceCamera(triggerTimer = true) {
+  if (scanInterval) {
+    clearInterval(scanInterval);
+    scanInterval = null;
+  }
+  if (stream) {
+    stream.getTracks().forEach((t) => t.stop());
+    stream = null;
+  }
+  const camContainer = document.getElementById('cameraContainer');
+  const camPlaceholder = document.getElementById('cameraPlaceholder');
+  const btnStop = document.getElementById('btnStopScan');
+  const btnStart = document.getElementById('btnStartScan');
+  if (camContainer) camContainer.classList.add('hidden');
+  if (camPlaceholder) camPlaceholder.classList.remove('hidden');
+  if (btnStop) btnStop.classList.add('hidden');
+  if (btnStart) btnStart.classList.remove('hidden');
+
+  if (triggerTimer) {
+    setStatus('Scanning dihentikan.');
+    startAutoSendTimer();
+  }
+}
+
+function triggerUnknownFaceNotif() {
+  const now = Date.now();
+  if (now - lastUnknownNotif > 4000) {
+    lastUnknownNotif = now;
+    setStatus('WAJAH TIDAK TERDETEKSI / TERDAFTAR', true);
+    ucapkanTeks('Wajah tidak terdaftar.');
+  }
+}
+
+function startFaceScanningLoop() {
+  const video = document.getElementById('video');
+  const overlay = document.getElementById('overlay');
+
+  scanInterval = setInterval(async () => {
+    if (activeMode !== 'face' || !modelLoaded || video.paused || video.ended) return;
+
+    const displaySize = { width: video.clientWidth, height: video.clientHeight };
+    if (displaySize.width === 0 || displaySize.height === 0) return;
+    faceapi.matchDimensions(overlay, displaySize);
+
+    const detection = await faceapi
+      .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 }))
+      .withFaceLandmarks()
+      .withFaceDescriptor();
+
+    const ctx = overlay.getContext('2d');
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    if (!detection) return;
+
+    const resized = faceapi.resizeResults(detection, displaySize);
+    const box = resized.detection.box;
+
+    let label = 'Wajah tidak terdaftar';
+    if (faceMatcher) {
+      const bestMatch = faceMatcher.findBestMatch(detection.descriptor);
+      if (bestMatch.label !== 'unknown') {
+        const nisn = bestMatch.label;
+        const now = Date.now();
+        if (!cooldownMap[nisn] || now - cooldownMap[nisn] > 4000) {
+          cooldownMap[nisn] = now;
+          const list = await getAllSiswaIDB();
+          const siswa = list.find((s) => s.nisn === nisn);
+          if (siswa) {
+            label = siswa.nama;
+            const kegiatan = getKegiatanAktif();
+            const sudah = cekSudahAbsen(nisn, kegiatan);
+            const ok = catatAbsenUnified(siswa, 'HADIR', kegiatan, false);
+            if (ok) {
+              getarHP(150);
+              ucapkanTeks(`${formatNamaBicara(siswa.nama)} Berhasil Absen`);
+              tampilkanPopupScan(nisn, `TERSIMPAN LOKAL - ${kegiatan}`, true, siswa);
+            } else if (sudah) {
+              const ke = tambahHitungScan(nisn, kegiatan);
+              tampilkanPopupScan(nisn, `SUDAH ABSEN (${ke}x) - ${kegiatan}`, false, siswa);
             }
           }
-        } catch {}
-      }
-    }
-    state.faceLoopId = requestAnimationFrame(runFaceLoop);
-  }
-
-  function populateClassSelects() {
-    const classes = [...new Set(state.master.map((s) => String(s.kelas || "").trim()).filter(Boolean))].sort();
-    const buildOpts = (selectEl, includeSemua) => {
-      const prev = selectEl.value;
-      selectEl.innerHTML = includeSemua
-        ? `<option value="SEMUA">Semua Kelas</option>`
-        : `<option value="">-- Pilih Kelas --</option>`;
-      classes.forEach((cls) => {
-        const opt = document.createElement("option");
-        opt.value = cls;
-        opt.textContent = cls;
-        selectEl.appendChild(opt);
-      });
-      if ([...selectEl.options].some((o) => o.value === prev)) selectEl.value = prev;
-    };
-
-    buildOpts(el.selectKelas, true);
-    buildOpts(el.editDataKelasSelect, false);
-    buildOpts(el.rekapKelasFilter, false);
-    buildOpts(el.manualKelasSelect, false);
-
-    el.manualKegiatanSelect.innerHTML = "";
-    KEGIATAN_DEFAULT.forEach((k) => {
-      const opt = document.createElement("option");
-      opt.value = k;
-      opt.textContent = k;
-      el.manualKegiatanSelect.appendChild(opt);
-    });
-    el.manualKegiatanSelect.value = el.selectKegiatan.value;
-  }
-
-  function refreshCounters() {
-    const kegiatan = el.selectKegiatan.value;
-    const kelas = el.selectKelas.value;
-    const today = todayIso();
-
-    const pool = kelas === "SEMUA" ? state.master : state.master.filter((s) => s.kelas === kelas);
-    const todayLogs = state.logs.filter((r) => r.tanggal === today && r.kegiatan === kegiatan);
-    const doneSet = new Set(todayLogs.filter((r) => kelas === "SEMUA" || r.kelas === kelas).map((r) => String(r.nisn)));
-
-    const belumCount = Math.max(0, pool.length - doneSet.size);
-    const rekapCount = todayLogs.filter((r) => kelas === "SEMUA" || r.kelas === kelas).length;
-
-    el.btnOpenBelum.textContent = `Belum (${belumCount})`;
-    el.btnOpenRekap.textContent = `Rekap (${rekapCount})`;
-    el.btnKirimAntrean.textContent = state.queue.length ? `KIRIM (${state.queue.length})` : "KIRIM";
-  }
-
-  function openModal(id) {
-    const modal = el[id];
-    if (!modal) return;
-    modal.classList.remove("hidden");
-    if (id === "modalBelum") renderBelumList();
-    if (id === "modalRekap") renderRekapList();
-    if (id === "modalManual") renderManualRows();
-    if (id === "modalData") renderEditDataList();
-  }
-
-  function closeModal(id) {
-    if (el[id]) el[id].classList.add("hidden");
-  }
-
-  function renderEditDataList() {
-    const kelas = el.editDataKelasSelect.value;
-    if (!kelas) {
-      el.editDataList.innerHTML = `<p class="empty-note">Pilih kelas terlebih dahulu.</p>`;
-      return;
-    }
-    const list = state.master.filter((s) => s.kelas === kelas);
-    if (!list.length) {
-      el.editDataList.innerHTML = `<p class="empty-note">Tidak ada siswa di kelas ${kelas}.</p>`;
-      return;
-    }
-    el.editDataList.innerHTML = list.map((s) => `
-      <div class="panel-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-        <div><strong>${s.nama}</strong><br/><small>${s.nisn} • ${s.kelas}</small></div>
-        <button type="button" class="btn-red" data-del-nisn="${s.nisn}">Hapus</button>
-      </div>
-    `).join("");
-  }
-
-  function renderBelumList() {
-    const kegiatan = el.selectKegiatan.value;
-    const kelas = el.selectKelas.value;
-    const today = todayIso();
-    el.belumMetaInfo.textContent = `Kegiatan: ${kegiatan} | Kelas: ${kelas === "SEMUA" ? "Semua Kelas" : kelas}`;
-
-    const doneSet = new Set(state.logs.filter((r) => r.tanggal === today && r.kegiatan === kegiatan).map((r) => String(r.nisn)));
-    const list = state.master.filter((s) => (kelas === "SEMUA" || s.kelas === kelas) && !doneSet.has(String(s.nisn)));
-
-    if (!list.length) {
-      el.belumListContainer.innerHTML = `<p class="empty-note">Semua siswa sudah absen.</p>`;
-      return;
-    }
-    el.belumListContainer.innerHTML = list.map((s) => `
-      <div class="panel-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-        <div><strong>${s.nama}</strong><br/><small>${s.nisn} • ${s.kelas}</small></div>
-        <button type="button" class="btn-green" data-mark-hadir="${s.nisn}">Hadir</button>
-      </div>
-    `).join("");
-  }
-
-  function renderRekapList() {
-    const kelas = el.rekapKelasFilter.value;
-    const q = (el.rekapSearchInput.value || "").trim().toLowerCase();
-    const today = todayIso();
-
-    if (!kelas) {
-      el.rekapListContainer.innerHTML = `<p class="empty-note">Pilih kelas terlebih dahulu untuk menampilkan data rekap.</p>`;
-      return;
-    }
-    const rows = state.logs.filter((r) => r.tanggal === today && r.kelas === kelas && (!q || String(r.nama).toLowerCase().includes(q) || String(r.nisn).includes(q)));
-    if (!rows.length) {
-      el.rekapListContainer.innerHTML = `<p class="empty-note">Belum ada data rekap hari ini untuk kelas ${kelas}.</p>`;
-      return;
-    }
-    el.rekapListContainer.innerHTML = rows.map((r) => `
-      <div class="panel-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-        <div><strong>${r.nama}</strong> (${r.kegiatan})<br/><small>${r.jam} • ${r.metode}</small></div>
-        <select data-edit-status="${r.dedupKey}">
-          ${["HADIR", "SAKIT", "IZIN", "ALPA"].map((st) => `<option value="${st}" ${r.status === st ? "selected" : ""}>${st}</option>`).join("")}
-        </select>
-      </div>
-    `).join("");
-  }
-
-  function renderManualRows() {
-    const kelas = el.manualKelasSelect.value;
-    if (!kelas) {
-      el.manualRowsContainer.innerHTML = `<p class="empty-note">Pilih kelas terlebih dahulu.</p>`;
-      return;
-    }
-    const students = state.master.filter((s) => s.kelas === kelas);
-    el.manualRowsContainer.innerHTML = students.map((s, i) => `
-      <div class="panel-box" style="display:grid;grid-template-columns:36px 1fr 112px;gap:6px;align-items:center;margin-bottom:6px;">
-        <span>${i + 1}</span><span>${s.nama}</span>
-        <select data-manual-nisn="${s.nisn}">
-          <option value="HADIR">HADIR</option>
-          <option value="SAKIT">SAKIT</option>
-          <option value="IZIN">IZIN</option>
-          <option value="ALPA">ALPA</option>
-        </select>
-      </div>
-    `).join("");
-  }
-
-  async function importFaceBulk(files) {
-    await ensureFaceModelsLazy();
-    if (!state.faceModelsLoaded || !window.faceapi) {
-      await showPopup({ title: "Model AI Belum Siap", message: "Tunggu sebentar lalu coba lagi.", type: "info" });
-      return;
-    }
-    let okCount = 0;
-    for (const file of files) {
-      const nisn = file.name.replace(/\.[^.]+$/, "").trim();
-      if (!nisn) continue;
-      const img = await new Promise((res, rej) => {
-        const im = new Image();
-        im.onload = () => res(im);
-        im.onerror = rej;
-        im.src = URL.createObjectURL(file);
-      });
-      const det = await window.faceapi.detectSingleFace(img, new window.faceapi.TinyFaceDetectorOptions()).withFaceLandmarks().withFaceDescriptor();
-      URL.revokeObjectURL(img.src);
-      if (det) { state.faceDb[nisn] = Array.from(det.descriptor); okCount++; }
-    }
-    saveJson(STORAGE_KEYS.FACE_DB, state.faceDb);
-    await showPopup({ title: "Import Wajah Selesai", message: `Berhasil konversi ${okCount} dari ${files.length} foto wajah.`, type: "success" });
-  }
-
-  function parseCsvMaster(text) {
-    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const parsed = [];
-    lines.forEach((line, idx) => {
-      const cols = line.split(/[;,]/).map((c) => c.trim());
-      if (idx === 0 && /nisn/i.test(cols[0])) return;
-      if (cols.length >= 3) {
-        parsed.push({ nisn: cols[0], nama: cols[1].toUpperCase(), kelas: cols[2].toUpperCase(), jk: (cols[3] || "").toUpperCase(), agama: (cols[4] || "").toUpperCase() });
-      }
-    });
-    if (parsed.length) {
-      state.master = parsed;
-      saveJson(STORAGE_KEYS.MASTER, state.master);
-      populateClassSelects();
-      refreshCounters();
-      showPopup({ title: "Import CSV Selesai", message: `Berhasil import ${parsed.length} siswa.`, type: "success" });
-    }
-  }
-
-  function buildTotalSheetRows(kegiatanName) {
-    const mapByNisn = new Map();
-    state.master.forEach((s) => {
-      mapByNisn.set(String(s.nisn), { NISN: s.nisn, NAMA: s.nama, KELAS: s.kelas, HADIR: 0, SAKIT: 0, IZIN: 0, ALPA: 0, QR: 0, FACE_ID: 0 });
-    });
-    state.logs.filter((r) => r.kegiatan === kegiatanName).forEach((r) => {
-      const key = String(r.nisn);
-      if (!mapByNisn.has(key)) {
-        mapByNisn.set(key, { NISN: r.nisn, NAMA: r.nama, KELAS: r.kelas, HADIR: 0, SAKIT: 0, IZIN: 0, ALPA: 0, QR: 0, FACE_ID: 0 });
-      }
-      const row = mapByNisn.get(key);
-      if (r.status === "HADIR") row.HADIR++;
-      else if (r.status === "SAKIT") row.SAKIT++;
-      else if (r.status === "IZIN") row.IZIN++;
-      else if (r.status === "ALPA") row.ALPA++;
-      if (r.metode === "FACE-ID") row.FACE_ID++;
-      else row.QR++;
-    });
-    return [...mapByNisn.values()].map((r, i) => ({ NO: i + 1, ...r }));
-  }
-
-  async function exportExcelWorkbook() {
-    if (!window.XLSX) {
-      await ensureScript("https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js");
-    }
-    const XLSX = window.XLSX;
-    const wb = XLSX.utils.book_new();
-    const baseSheets = ["MASTER SISWA", "HASIL ABSEN", "REKAP MTK", "REKAP SHALAT DZUHUR", "REKAP SHALAT ASHAR", "REKAP PIKET HARIAN", "TOTAL"];
-    const extra = state.extraSheets || {};
-
-    baseSheets.forEach((name) => {
-      if (Array.isArray(extra[name]) && extra[name].length) {
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(extra[name]), sanitizeSheetName(name));
-      } else if (name === "MASTER SISWA") {
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.master.map((s) => ({ NISN: s.nisn, NAMA: s.nama, KELAS: s.kelas, AGAMA: s.agama || "" }))), "MASTER SISWA");
-      } else if (name === "HASIL ABSEN") {
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.logs.map((r) => ({ TANGGAL: r.tanggal, JAM: r.jam, NISN: r.nisn, NAMA: r.nama, KELAS: r.kelas, KEGIATAN: r.kegiatan, STATUS: r.status, BULAN: r.bulan, METODE: r.metode }))), "HASIL ABSEN");
+        } else {
+          label = 'Terdeteksi ✓';
+        }
       } else {
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([["INFO", "Belum ada data template"]]), sanitizeSheetName(name));
+        triggerUnknownFaceNotif();
       }
-    });
+    } else {
+      triggerUnknownFaceNotif();
+    }
 
-    const kegiatanSet = new Set([...KEGIATAN_DEFAULT, ...state.logs.map((r) => r.kegiatan).filter(Boolean)]);
-    kegiatanSet.forEach((keg) => {
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(buildTotalSheetRows(keg)), toTotalSheetName(keg));
-    });
-    XLSX.writeFile(wb, `REKAP_ABSEN_${todayIso()}.xlsx`);
+    const drawBox = new faceapi.draw.DrawBox(box, { label });
+    drawBox.draw(overlay);
+  }, 500);
+}
+
+async function scanFromFile(file) {
+  if (!modelLoaded) {
+    await showPopup({ title: 'Tunggu Sebentar', message: 'Model AI belum siap.', type: 'info', okText: 'Oke' });
+    return;
+  }
+  try {
+    const img = await faceapi.bufferToImage(file);
+    const detection = await faceapi
+      .detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.4 }))
+      .withFaceLandmarks()
+      .withFaceDescriptor();
+    if (!detection || !faceMatcher) {
+      setStatus('WAJAH TIDAK TERDETEKSI / TERDAFTAR', true);
+      ucapkanTeks('Wajah tidak terdaftar.');
+      return;
+    }
+    const bestMatch = faceMatcher.findBestMatch(detection.descriptor);
+    if (bestMatch.label === 'unknown') {
+      setStatus('WAJAH TIDAK TERDETEKSI / TERDAFTAR', true);
+      ucapkanTeks('Wajah tidak terdaftar.');
+      return;
+    }
+    const list = await getAllSiswaIDB();
+    const siswa = list.find((s) => s.nisn === bestMatch.label);
+    if (siswa) {
+      const ok = catatAbsenUnified(siswa, 'HADIR', getKegiatanAktif(), false);
+      if (ok) tampilkanPopupScan(siswa.nisn, `TERSIMPAN LOKAL - ${getKegiatanAktif()}`, true, siswa);
+    }
+  } catch (err) {
+    await showPopup({ title: 'Gagal Memproses Gambar', message: err.message, type: 'warn', okText: 'Tutup' });
+  }
+}
+
+// =========================================
+// 9. SAKELAR MODE QR <-> FACE-ID
+// =========================================
+async function applyModeUI(mode) {
+  activeMode = (mode === 'face') ? 'face' : 'qr';
+  localStorage.setItem(STORAGE_MODE_KEY, activeMode);
+  document.body.setAttribute('data-mode', activeMode);
+
+  const subtitle = document.getElementById('modeSubtitle');
+  const labelBtn = document.getElementById('switchModeLabel');
+  const iconBtn = document.getElementById('switchModeIcon');
+  const labelRekap = document.getElementById('labelDataRekap');
+
+  if (activeMode === 'face') {
+    if (subtitle) subtitle.textContent = '(FACE ID)';
+    if (labelBtn) labelBtn.textContent = 'QR';
+    if (iconBtn) iconBtn.textContent = '▦';
+    if (labelRekap) labelRekap.textContent = 'Rekap Excel, Lihat Rekapan & Backup Wajah';
+
+    await stopQrScanner();
+    await loadCameraList();
+    if (!modelLoaded) loadModels().then(() => syncMasterFromAppsScript(false));
+    setStatus('Mode FACE-ID aktif. Tekan Start Scanning.');
+  } else {
+    if (subtitle) subtitle.textContent = '(BARCODE)';
+    if (labelBtn) labelBtn.textContent = 'FACE-ID';
+    if (iconBtn) iconBtn.textContent = '☺';
+    if (labelRekap) labelRekap.textContent = 'Rekap Excel, Lihat Rekapan & Backup Data';
+
+    stopFaceCamera(false);
+    startQrScanner();
+    setStatus('Mode QR / BARCODE aktif. Menunggu hasil scan...');
   }
 
-  function bindEvents() {
-    el.btnSwitchMode.addEventListener("click", () => applyMode(state.mode === "qr" ? "face" : "qr", { fromSwitch: true }));
-    el.selectKegiatan.addEventListener("change", refreshCounters);
-    el.selectKelas.addEventListener("change", refreshCounters);
-    el.btnToggleScan.addEventListener("click", startScanning);
+  await populateKelasHomeDropdown();
+  await updateCounters();
+}
 
-    el.btnScanImage.addEventListener("click", () => el.fileScanInput.click());
-    el.fileScanInput.addEventListener("change", async (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      if (state.mode === "qr") {
-        if (!window.Html5Qrcode) await ensureScript("https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js");
-        const temp = new window.Html5Qrcode("qrReaderContainer");
-        try {
-          const decoded = await temp.scanFile(file, true);
-          recordAttendance(decoded, "HADIR", null, "QR");
-        } catch {
-          setStatus("QR pada gambar tidak terbaca.");
-        }
-      }
-      e.target.value = "";
+// =========================================
+// 10. DROPDOWN, COUNTER & MODAL
+// =========================================
+async function populateKelasHomeDropdown() {
+  const kelasSet = getUniqueKelasListFromArray(await getAllSiswaUnified());
+  const select = document.getElementById('selectKelasHome');
+  if (!select) return;
+  const prevVal = (select.value || '').trim().toUpperCase();
+  select.innerHTML = '<option value="">Semua Kelas</option>';
+  kelasSet.forEach((k) => {
+    const opt = document.createElement('option');
+    opt.value = k;
+    opt.textContent = k;
+    select.appendChild(opt);
+  });
+  select.value = (prevVal && kelasSet.includes(prevVal)) ? prevVal : '';
+}
+
+async function populateKelasDropdownById(id, defaultLabel = '-- Pilih Kelas --') {
+  const kelasSet = getUniqueKelasListFromArray(await getAllSiswaUnified());
+  const select = document.getElementById(id);
+  if (!select) return;
+  const prevVal = (select.value || '').trim().toUpperCase();
+  select.innerHTML = `<option value="">${defaultLabel}</option>`;
+  kelasSet.forEach((k) => {
+    const opt = document.createElement('option');
+    opt.value = k;
+    opt.textContent = k;
+    select.appendChild(opt);
+  });
+  if (prevVal && kelasSet.includes(prevVal)) select.value = prevVal;
+}
+
+async function updateCounters() {
+  const siswaList = await getAllSiswaUnified();
+  const absenList = getAbsenHariIni();
+  const kegiatan = getKegiatanAktif();
+  const kelasHome = getKelasHomeAktif();
+  const isShalat = isKegiatanShalat(kegiatan);
+
+  const nisnSudah = new Set(absenList.filter((a) => a.kegiatan === kegiatan).map((a) => String(a.nisn).trim()));
+  const filtered = siswaList.filter((s) => {
+    const kelasSiswa = String(s.kelas || '').trim().toUpperCase();
+    if (kelasHome && kelasSiswa !== kelasHome) return false;
+    if (isShalat && isNonMuslim(s)) return false;
+    return true;
+  });
+
+  const elBelum = document.getElementById('countBelum');
+  const elRekap = document.getElementById('countRekap');
+  if (elBelum) elBelum.textContent = filtered.filter((s) => !nisnSudah.has(String(s.nisn).trim())).length;
+  if (elRekap) elRekap.textContent = absenList.length;
+}
+
+async function renderManualTable(kelas) {
+  const tbody = document.getElementById('tbodyManualGrid');
+  tbody.innerHTML = '';
+  if (!kelas) return;
+
+  const kegiatan = document.getElementById('selectKegiatanGrid').value;
+  const statuses = getStatusListForKegiatan(kegiatan);
+  const isShalat = isKegiatanShalat(kegiatan);
+
+  const siswaList = (await getAllSiswaUnified())
+    .filter((s) => String(s.kelas || '').trim().toUpperCase() === kelas)
+    .sort((a, b) => a.nama.localeCompare(b.nama));
+
+  const absenList = getAbsenHariIni().filter((a) => a.kegiatan === kegiatan);
+  const mapSudah = {};
+  absenList.forEach((a) => { mapSudah[String(a.nisn).trim()] = a; });
+
+  siswaList.forEach((s, idx) => {
+    const rec = mapSudah[String(s.nisn).trim()];
+    const savedStatus = rec ? String(rec.status).toUpperCase() : '';
+    const nonMuslimDisabled = isShalat && isNonMuslim(s);
+    const isLocked = nonMuslimDisabled || Boolean(rec);
+
+    const tr = document.createElement('tr');
+    if (nonMuslimDisabled) tr.classList.add('row-nonmuslim');
+    else if (rec) tr.classList.add('row-saved');
+
+    const radiosHtml = statuses.map((st) => {
+      const isChecked = savedStatus === st.toUpperCase();
+      return `
+        <label class="radio-pill ${isChecked ? 'selected' : ''}" style="${isLocked ? 'opacity:0.65; cursor:not-allowed;' : ''}">
+          <input type="radio" name="status_${s.nisn}" value="${st}" data-nisn="${s.nisn}" ${isChecked ? 'checked' : ''} ${isLocked ? 'disabled' : ''} />
+          <span>${st}</span>
+        </label>
+      `;
+    }).join('');
+
+    tr.innerHTML = `
+      <td class="td-no">${idx + 1}</td>
+      <td class="td-nama">
+        <strong>${s.nama}</strong>
+        <small>NISN: ${s.nisn}${s.jk ? ` • ${s.jk}` : ''}${s.agama ? ` • ${s.agama}` : ''}</small>
+        ${nonMuslimDisabled ? '<span class="badge-nonmuslim">Non-Muslim</span>' : (rec ? `<span class="badge-tercatat">✓ ${rec.status} (${rec.jam})</span>` : '')}
+      </td>
+      <td class="td-status"><div class="radio-group">${radiosHtml}</div></td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  tbody.querySelectorAll('input[type="radio"]:not(:disabled)').forEach((radio) => {
+    radio.addEventListener('change', (e) => {
+      const group = e.target.closest('.radio-group');
+      group.querySelectorAll('.radio-pill').forEach((lbl) => lbl.classList.remove('selected'));
+      e.target.closest('.radio-pill').classList.add('selected');
     });
+  });
+}
 
-    el.btnInfo.addEventListener("click", () => {
-      showPopup({
-        title: "Panduan Aplikasi",
-        message: "Switch pojok kiri atas pindah QR ↔ Face-ID.\nKIRIM: Kirim antrean ke Google Sheets (lalu Fonnte via Apps Script); otomatis 10 menit setelah Stop Scanning.\nFoto repo khusus kelas binaan (XII B2).",
-        type: "info"
-      });
-    });
+async function renderSiswaData() {
+  const selectedKelas = (document.getElementById('selectKelasData').value || '').trim().toUpperCase();
+  const container = document.getElementById('listSiswaData');
+  container.innerHTML = '';
 
-    el.btnInputManual.addEventListener("click", () => openModal("modalManual"));
-    el.btnOpenBelum.addEventListener("click", () => openModal("modalBelum"));
-    el.btnOpenData.addEventListener("click", () => openModal("modalData"));
-    el.btnOpenRekap.addEventListener("click", () => openModal("modalRekap"));
-    el.btnDataLihatRekap.addEventListener("click", () => { closeModal("modalData"); openModal("modalRekap"); });
-    document.querySelectorAll("[data-close]").forEach((btn) => btn.addEventListener("click", () => closeModal(btn.dataset.close)));
-
-    el.btnKirimAntrean.addEventListener("click", () => kirimKeAppsScript(false));
-
-    el.belumListContainer.addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-mark-hadir]");
-      if (!btn) return;
-      recordAttendance(btn.dataset.markHadir, "HADIR", null, "MANUAL");
-      renderBelumList();
-    });
-
-    el.editDataKelasSelect.addEventListener("change", renderEditDataList);
-    el.editDataList.addEventListener("click", async (e) => {
-      const btn = e.target.closest("[data-del-nisn]");
-      if (!btn) return;
-      const nisn = btn.dataset.delNisn;
-      const yakin = await showPopup({ title: "Hapus Siswa?", message: `Hapus siswa NISN ${nisn}?`, type: "warn", okText: "Hapus", cancelText: "Batal" });
-      if (!yakin) return;
-      state.master = state.master.filter((s) => String(s.nisn) !== String(nisn));
-      saveJson(STORAGE_KEYS.MASTER, state.master);
-      populateClassSelects();
-      renderEditDataList();
-      refreshCounters();
-    });
-
-    el.rekapKelasFilter.addEventListener("change", renderRekapList);
-    el.rekapSearchInput.addEventListener("input", renderRekapList);
-    el.rekapListContainer.addEventListener("change", (e) => {
-      const sel = e.target.closest("[data-edit-status]");
-      if (!sel) return;
-      const target = state.logs.find((r) => r.dedupKey === sel.dataset.editStatus);
-      if (target) {
-        target.status = sel.value;
-        saveJson(STORAGE_KEYS.LOGS, state.logs);
-        refreshCounters();
-      }
-    });
-
-    el.btnResetHariIni.addEventListener("click", async () => {
-      const yakin = await showPopup({ title: "Reset Hari Ini?", message: "Hapus semua rekap absen hari ini?", type: "warn", okText: "Reset", cancelText: "Batal" });
-      if (!yakin) return;
-      const today = todayIso();
-      state.logs = state.logs.filter((r) => r.tanggal !== today);
-      saveJson(STORAGE_KEYS.LOGS, state.logs);
-      renderRekapList();
-      refreshCounters();
-    });
-
-    el.manualKelasSelect.addEventListener("change", renderManualRows);
-    el.btnSimpanManualSemua.addEventListener("click", () => {
-      const kegiatan = el.manualKegiatanSelect.value;
-      el.manualRowsContainer.querySelectorAll("[data-manual-nisn]").forEach((sel) => {
-        recordAttendance(sel.dataset.manualNisn, sel.value, kegiatan, "MANUAL");
-      });
-      closeModal("modalManual");
-    });
-
-    el.csvMasterInput.addEventListener("change", (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => parseCsvMaster(String(reader.result || ""));
-      reader.readAsText(file);
-      e.target.value = "";
-    });
-
-    el.faceBulkInput.addEventListener("change", (e) => {
-      const files = [...(e.target.files || [])];
-      if (files.length) importFaceBulk(files);
-      e.target.value = "";
-    });
-
-    el.btnAddSiswa.addEventListener("click", () => {
-      const nisn = el.addSiswaNisn.value.trim();
-      const nama = el.addSiswaNama.value.trim().toUpperCase();
-      const kelas = el.addSiswaKelas.value.trim().toUpperCase();
-      if (!nisn || !nama || !kelas) return;
-      state.master.push({ nisn, nama, kelas });
-      saveJson(STORAGE_KEYS.MASTER, state.master);
-      el.addSiswaNisn.value = ""; el.addSiswaNama.value = ""; el.addSiswaKelas.value = "";
-      populateClassSelects();
-      renderEditDataList();
-      refreshCounters();
-    });
-
-    el.btnBackupJson.addEventListener("click", () => {
-      const payload = { master: state.master, logs: state.logs, queue: state.queue, faceDb: state.faceDb, extraSheets: state.extraSheets };
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `BACKUP_ABSEN_${todayIso()}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-    });
-
-    el.btnRestoreJson.addEventListener("click", () => el.restoreJsonInput.click());
-    el.restoreJsonInput.addEventListener("change", (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        try {
-          const data = JSON.parse(String(reader.result || "{}"));
-          if (Array.isArray(data.master)) state.master = data.master;
-          if (Array.isArray(data.logs)) state.logs = data.logs;
-          if (Array.isArray(data.queue)) state.queue = data.queue;
-          if (data.faceDb && typeof data.faceDb === "object") state.faceDb = data.faceDb;
-          if (data.extraSheets) state.extraSheets = data.extraSheets;
-          saveJson(STORAGE_KEYS.MASTER, state.master);
-          saveJson(STORAGE_KEYS.LOGS, state.logs);
-          saveJson(STORAGE_KEYS.QUEUE, state.queue);
-          saveJson(STORAGE_KEYS.FACE_DB, state.faceDb);
-          saveJson(STORAGE_KEYS.EXTRA_SHEETS, state.extraSheets);
-          populateClassSelects();
-          refreshCounters();
-          showPopup({ title: "Restore Berhasil", message: "Data berhasil dipulihkan.", type: "success" });
-        } catch {
-          showPopup({ title: "File Tidak Valid", message: "File JSON tidak valid.", type: "warn" });
-        }
-      };
-      reader.readAsText(file);
-      e.target.value = "";
-    });
-
-    el.btnDataExportExcel.addEventListener("click", exportExcelWorkbook);
-    el.btnRekapExportExcel.addEventListener("click", exportExcelWorkbook);
-
-    el.btnClearCache.addEventListener("click", async () => {
-      if ("caches" in window) {
-        const keys = await caches.keys();
-        await Promise.all(keys.map((k) => caches.delete(k)));
-      }
-      location.reload();
-    });
+  if (!selectedKelas) {
+    container.innerHTML = '<small style="color:#64748b;">Pilih kelas terlebih dahulu untuk melihat data siswa.</small>';
+    return;
   }
 
-  window.addEventListener("load", hideSplashScreen);
+  const allSiswa = await getAllSiswaUnified();
+  const list = allSiswa
+    .filter((s) => String(s.kelas || '').trim().toUpperCase() === selectedKelas)
+    .sort((a, b) => a.nama.localeCompare(b.nama));
 
-  document.addEventListener("DOMContentLoaded", async () => {
-    cacheDom();
-    bindEvents();
-    populateClassSelects();
-    refreshCounters();
-    await applyMode(state.mode, { fromSwitch: false });
-    syncMasterFromAppsScript();
+  if (list.length === 0) {
+    container.innerHTML = '<small style="color:#64748b;">Tidak ada siswa di kelas ini.</small>';
+    return;
+  }
 
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("./sw.js").catch(() => {});
+  list.forEach((s) => {
+    const hasFace = Array.isArray(s.descriptor) && s.descriptor.length === 128;
+    const item = document.createElement('div');
+    item.className = 'list-item';
+    item.innerHTML = `
+      <div>
+        <strong>${s.nama}</strong>
+        <small>${s.nisn} • ${s.kelas}${s.jk ? ` • ${s.jk}` : ''}${s.agama ? ` • ${s.agama}` : ''}</small>
+        ${activeMode === 'face' ? `<div style="font-size:0.74rem; font-weight:700; color:${hasFace ? '#16a34a' : '#d97706'};">${hasFace ? '✓ Wajah terdaftar' : 'Belum ada wajah'}</div>` : ''}
+      </div>
+      <div style="display:flex; gap:4px; flex-wrap:wrap; justify-content:flex-end;">
+        <button class="btn-sm btn-amber" data-edit="${s.nisn}">Edit</button>
+        ${activeMode === 'face' ? `<button class="btn-sm btn-green" data-photo="${s.nisn}">${hasFace ? 'Ulang' : 'Daftar'}</button>` : ''}
+        <button class="btn-sm btn-red" data-del="${s.nisn}">×</button>
+      </div>
+    `;
+    container.appendChild(item);
+  });
+
+  container.querySelectorAll('[data-edit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const siswa = list.find((x) => x.nisn === btn.getAttribute('data-edit'));
+      if (!siswa) return;
+      document.getElementById('editSiswaNisn').value = siswa.nisn;
+      document.getElementById('editSiswaNisnShow').value = siswa.nisn;
+      document.getElementById('editSiswaNama').value = siswa.nama;
+      document.getElementById('editSiswaKelas').value = siswa.kelas;
+      document.getElementById('editSiswaJk').value = siswa.jk || '';
+      document.getElementById('editSiswaAgama').value = siswa.agama || '';
+      document.getElementById('modalEditSiswa').classList.remove('hidden');
+    });
+  });
+
+  container.querySelectorAll('[data-photo]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      targetNisnForPhoto = btn.getAttribute('data-photo');
+      document.getElementById('facePhotoInput').click();
+    });
+  });
+
+  container.querySelectorAll('[data-del]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const nisn = btn.getAttribute('data-del');
+      const yakin = await showPopup({
+        title: 'Hapus Siswa?',
+        message: `Hapus siswa dengan NISN ${nisn} dari aplikasi?`,
+        type: 'warn',
+        okText: 'Hapus',
+        cancelText: 'Batal'
+      });
+      if (yakin) {
+        delete cacheSiswa[nisn];
+        simpanMasterLokal();
+        await deleteSiswaIDB(nisn);
+        await populateKelasHomeDropdown();
+        await populateKelasDropdownById('selectKelasData');
+        await renderSiswaData();
+        await rebuildFaceMatcher();
+        await updateCounters();
+      }
+    });
+  });
+}
+
+async function renderBelum() {
+  const siswaList = await getAllSiswaUnified();
+  const absenList = getAbsenHariIni();
+  const kegiatan = getKegiatanAktif();
+  const kelasHome = getKelasHomeAktif();
+  const isShalat = isKegiatanShalat(kegiatan);
+  const nisnSudah = new Set(absenList.filter((a) => a.kegiatan === kegiatan).map((a) => String(a.nisn).trim()));
+
+  const belumList = siswaList.filter((s) => {
+    const kelasSiswa = String(s.kelas || '').trim().toUpperCase();
+    if (kelasHome && kelasSiswa !== kelasHome) return false;
+    if (isShalat && isNonMuslim(s)) return false;
+    return !nisnSudah.has(String(s.nisn).trim());
+  });
+
+  const container = document.getElementById('listBelum');
+  container.innerHTML = `<div style="font-size:0.8rem; font-weight:700; color:#14532d; margin-bottom:6px;">Kegiatan: ${kegiatan} | Kelas: ${kelasHome || 'Semua Kelas'}</div>`;
+
+  if (belumList.length === 0) {
+    container.innerHTML += '<small style="color:#16a34a;">Semua siswa sudah absen (atau belum ada data master).</small>';
+    return;
+  }
+
+  belumList.forEach((s) => {
+    const item = document.createElement('div');
+    item.className = 'list-item';
+    item.innerHTML = `
+      <div><strong>${s.nama}</strong><small>${s.nisn} • ${s.kelas}</small></div>
+      <button class="btn-sm btn-green" data-hadir-belum="${s.nisn}">Hadir</button>
+    `;
+    container.appendChild(item);
+  });
+
+  container.querySelectorAll('[data-hadir-belum]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const nisn = btn.getAttribute('data-hadir-belum');
+      const siswa = siswaList.find((x) => x.nisn === nisn) || cacheSiswa[nisn] || nisn;
+      catatAbsenUnified(siswa, 'HADIR');
+      await renderBelum();
+    });
+  });
+}
+
+function renderRekap() {
+  const list = getAbsenHariIni();
+  const selectedKelas = (document.getElementById('selectKelasRekap').value || '').trim().toUpperCase();
+  const keyword = (document.getElementById('searchRekap').value || '').trim().toUpperCase();
+  const container = document.getElementById('listRekap');
+  container.innerHTML = '';
+
+  if (!selectedKelas) {
+    container.innerHTML = '<small style="color:#64748b;">Pilih kelas terlebih dahulu untuk menampilkan data rekap.</small>';
+    return;
+  }
+
+  const filtered = list
+    .map((a, idx) => ({ ...a, originalIndex: idx }))
+    .filter((a) => {
+      if (String(a.kelas || '').trim().toUpperCase() !== selectedKelas) return false;
+      if (keyword && !String(a.nama || '').toUpperCase().includes(keyword)) return false;
+      return true;
+    });
+
+  if (filtered.length === 0) {
+    container.innerHTML = '<small style="color:#64748b;">Tidak ada data absen yang cocok.</small>';
+    return;
+  }
+
+  filtered.forEach((a) => {
+    const item = document.createElement('div');
+    item.className = 'list-item';
+    item.innerHTML = `
+      <div><strong>${a.nama}</strong><small>${a.kelas} • ${a.kegiatan} • <b>${a.status}</b></small></div>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <span style="font-size:0.78rem; font-weight:700; color:#16a34a;">${a.jam}</span>
+        <button class="btn-sm btn-amber" data-edit-absen="${a.originalIndex}" style="padding:5px 8px;">Edit</button>
+      </div>
+    `;
+    container.appendChild(item);
+  });
+
+  container.querySelectorAll('[data-edit-absen]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-edit-absen'));
+      const rec = list[idx];
+      if (!rec) return;
+
+      document.getElementById('editAbsenIndex').value = idx;
+      document.getElementById('editAbsenInfo').textContent = `${rec.nama} (${rec.kelas}) — ${rec.kegiatan}`;
+
+      const select = document.getElementById('editAbsenStatus');
+      select.innerHTML = '';
+      getStatusListForKegiatan(rec.kegiatan).forEach((st) => {
+        const opt = document.createElement('option');
+        opt.value = st.toUpperCase();
+        opt.textContent = st.toUpperCase();
+        if (st.toUpperCase() === String(rec.status).toUpperCase()) opt.selected = true;
+        select.appendChild(opt);
+      });
+      document.getElementById('modalEditAbsen').classList.remove('hidden');
+    });
+  });
+}
+
+// =========================================
+// 11. EXPORT EXCEL & LIHAT REKAPAN
+// =========================================
+const NAMA_BULAN = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+
+function getNamaBulanFromDate(dateStr) {
+  const parts = String(dateStr).split('-');
+  return parts.length === 3 ? (NAMA_BULAN[parseInt(parts[1], 10) - 1] || '') : '';
+}
+
+function formatDateDMY(dateStr) {
+  const parts = String(dateStr).split('-');
+  return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : dateStr;
+}
+
+function statusToCode(status) {
+  const s = String(status || '').toUpperCase();
+  if (s === 'HADIR') return 'H';
+  if (s === 'SAKIT') return 'S';
+  if (s === 'IZIN') return 'I';
+  if (s === 'ALPA') return 'A';
+  if (s === 'TERLAMBAT') return 'T';
+  if (s === 'HAID') return 'HAID';
+  if (s === 'TIDAK SHALAT') return 'TS';
+  return s;
+}
+
+function getAllAbsenRecords() {
+  const allData = getAllRekapData();
+  const out = [];
+  Object.keys(allData).sort().forEach((tgl) => {
+    (allData[tgl] || []).forEach((r) => out.push({ ...r, tanggal: r.tanggal || tgl }));
+  });
+  return out;
+}
+
+async function renderTabelRekapanPopup() {
+  const wrap = document.getElementById('excelTableWrap');
+  const kelas = (document.getElementById('selectKelasRekapan').value || '').trim().toUpperCase();
+  const kegiatan = document.getElementById('selectKegiatanRekapan').value;
+  if (!kelas) { wrap.innerHTML = '<small style="color:#64748b; padding:12px; display:block;">Belum ada data kelas.</small>'; return; }
+
+  const siswaList = (await getAllSiswaUnified())
+    .filter((s) => String(s.kelas || '').trim().toUpperCase() === kelas)
+    .sort((a, b) => a.nama.localeCompare(b.nama));
+  const allRecords = getAllAbsenRecords().filter((r) => String(r.kelas || '').trim().toUpperCase() === kelas && r.kegiatan === kegiatan);
+
+  let html = '<table class="excel-table"><thead><tr><th>NO</th><th>NISN</th><th class="col-nama-left">NAMA</th>';
+  if (kegiatan === 'MATEMATIKA') {
+    const mtkDates = [...new Set(allRecords.map((r) => r.tanggal))].sort();
+    const maxP = Math.max(10, mtkDates.length);
+    for (let i = 1; i <= maxP; i++) html += `<th>P${i}</th>`;
+    html += '</tr></thead><tbody>';
+    siswaList.forEach((s, idx) => {
+      html += `<tr><td>${idx + 1}</td><td>${s.nisn}</td><td class="col-nama-left">${s.nama}</td>`;
+      for (let i = 0; i < maxP; i++) {
+        const tgl = mtkDates[i];
+        const rec = tgl ? allRecords.find((r) => r.nisn === s.nisn && r.tanggal === tgl) : null;
+        html += `<td>${rec ? `${statusToCode(rec.status)} ${formatDateDMY(tgl)}` : ''}</td>`;
+      }
+      html += '</tr>';
+    });
+  } else {
+    const isShalat = isKegiatanShalat(kegiatan);
+    const bulanSet = new Set(allRecords.map((r) => getNamaBulanFromDate(r.tanggal)).filter(Boolean));
+    const bulanList = bulanSet.size > 0 ? NAMA_BULAN.filter((b) => bulanSet.has(b)) : [NAMA_BULAN[new Date().getMonth()]];
+    html += '<th>BULAN</th>';
+    for (let d = 1; d <= 31; d++) html += `<th>${d}</th>`;
+    html += isShalat ? '<th>L/P</th><th>H</th><th>S</th><th>I</th><th>A</th><th>HAID</th><th>TS</th>' : '<th>L/P</th><th>H</th><th>S</th><th>I</th><th>A</th><th>T</th>';
+    html += '</tr></thead><tbody>';
+    let no = 1;
+    bulanList.forEach((bulan) => {
+      siswaList.forEach((s) => {
+        let h = 0, sk = 0, iz = 0, a = 0, t = 0, haid = 0, ts = 0, daysHtml = '';
+        for (let d = 1; d <= 31; d++) {
+          const dayStr = String(d).padStart(2, '0');
+          const rec = allRecords.find((r) => r.nisn === s.nisn && getNamaBulanFromDate(r.tanggal) === bulan && String(r.tanggal).endsWith(`-${dayStr}`));
+          if (rec) {
+            const st = String(rec.status).toUpperCase();
+            if (st === 'HADIR') h++; else if (st === 'SAKIT') sk++; else if (st === 'IZIN') iz++; else if (st === 'ALPA') a++; else if (st === 'TERLAMBAT') t++; else if (st === 'HAID') haid++; else if (st === 'TIDAK SHALAT') ts++;
+            daysHtml += `<td>${statusToCode(st)}</td>`;
+          } else daysHtml += '<td></td>';
+        }
+        html += `<tr><td>${no++}</td><td>${s.nisn}</td><td class="col-nama-left">${s.nama}</td><td>${bulan}</td>${daysHtml}`;
+        html += isShalat ? `<td>${s.jk || ''}</td><td>${h}</td><td>${sk}</td><td>${iz}</td><td>${a}</td><td>${haid}</td><td>${ts}</td></tr>` : `<td>${s.jk || ''}</td><td>${h}</td><td>${sk}</td><td>${iz}</td><td>${a}</td><td>${t}</td></tr>`;
+      });
+    });
+  }
+  html += '</tbody></table>';
+  wrap.innerHTML = html;
+}
+
+async function downloadExcelRekap() {
+  if (typeof XLSX === 'undefined') {
+    await showPopup({ title: 'Excel Belum Siap', message: 'Library Excel (SheetJS) belum termuat.', type: 'warn', okText: 'Tutup' });
+    return;
+  }
+  const siswaList = (await getAllSiswaUnified()).sort((a, b) => (a.kelas || '').localeCompare(b.kelas || '') || a.nama.localeCompare(b.nama));
+  const allRecords = getAllAbsenRecords();
+  const wb = XLSX.utils.book_new();
+
+  const masterRows = [['NISN', 'NAMA', 'KELAS', 'L/P', 'AGAMA']];
+  siswaList.forEach((s) => masterRows.push([s.nisn, s.nama, s.kelas || '', s.jk || '', s.agama || '']));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(masterRows), 'MASTER SISWA');
+
+  const hasilRows = [['TANGGAL', 'JAM', 'NISN', 'NAMA', 'KELAS', 'KEGIATAN', 'STATUS']];
+  allRecords.forEach((r) => hasilRows.push([r.tanggal, r.jam, r.nisn, r.nama, r.kelas, r.kegiatan, r.status]));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(hasilRows), 'HASIL ABSEN');
+
+  XLSX.writeFile(wb, `ABSEN_${activeMode.toUpperCase()}_${getTodayKey()}.xlsx`);
+}
+
+async function clearAppCacheAndReload() {
+  const yakin = await showPopup({
+    title: 'Hapus Cache Aplikasi?',
+    message: 'Muat ulang aplikasi versi terbaru?\n\nData siswa dan rekap absen TIDAK akan terhapus.',
+    type: 'info',
+    okText: 'Muat Ulang',
+    cancelText: 'Batal'
+  });
+  if (!yakin) return;
+  try {
+    if ('caches' in window) {
+      const names = await caches.keys();
+      await Promise.all(names.map((name) => caches.delete(name)));
+    }
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((reg) => reg.unregister()));
+    }
+    window.location.replace(`${window.location.href.split('?')[0]}?update=${Date.now()}`);
+  } catch (err) {
+    window.location.reload(true);
+  }
+}
+
+// =========================================
+// 12. INISIALISASI & EVENT LISTENERS
+// =========================================
+document.addEventListener('DOMContentLoaded', async () => {
+  hideSplashScreen();
+  muatMasterDariLokal();
+
+  try {
+    db = await openDB();
+    const idbList = await getAllSiswaIDB();
+    idbList.forEach((s) => {
+      cacheSiswa[s.nisn] = { nisn: s.nisn, nama: s.nama, kelas: s.kelas, jk: s.jk || '', agama: s.agama || '' };
+    });
+    simpanMasterLokal();
+  } catch (e) {}
+
+  await applyModeUI(activeMode);
+
+  // Sakelar QR <-> Face-ID
+  document.getElementById('btnSwitchMode').addEventListener('click', async () => {
+    const nextMode = activeMode === 'qr' ? 'face' : 'qr';
+    await applyModeUI(nextMode);
+  });
+
+  // Sinkron master di latar belakang
+  syncMasterFromAppsScript(false);
+
+  document.getElementById('selectKegiatan').addEventListener('change', () => {
+    updateCounters();
+    setStatus(`Pilih kegiatan: ${getKegiatanAktif()}`);
+  });
+  document.getElementById('selectKelasHome').addEventListener('change', () => {
+    updateCounters();
+    setStatus(`Filter kelas: ${getKelasHomeAktif() || 'Semua Kelas'}`);
+  });
+
+  document.getElementById('btnStartScan').addEventListener('click', startFaceCamera);
+  document.getElementById('btnStopScan').addEventListener('click', () => stopFaceCamera(true));
+  document.getElementById('btnKirimSheets').addEventListener('click', () => kirimKeSheets(false));
+  document.getElementById('btnClearCache').addEventListener('click', clearAppCacheAndReload);
+  document.getElementById('btnExportExcel').addEventListener('click', downloadExcelRekap);
+  document.getElementById('btnExportExcel2').addEventListener('click', downloadExcelRekap);
+
+  document.getElementById('scanFileInput').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      await scanFromFile(file);
+      e.target.value = '';
     }
   });
-})();
+
+  document.getElementById('btnInfo').addEventListener('click', async () => {
+    await showPopup({
+      title: 'Panduan Aplikasi',
+      message: '• Tombol pojok kiri atas: pindah mode QR ↔ FACE-ID.\n• Pilih Kegiatan & Kelas di halaman awal.\n• KIRIM: Kirim antrean absen ke Google Sheets (auto-kirim 10 menit).\n• DATA: Import CSV, Bulk Foto (Face-ID), Lihat Rekapan, Excel, Backup/Restore.\n• INPUT MANUAL & Rekap: Edit status dan data siswa.',
+      type: 'info',
+      okText: 'Mengerti'
+    });
+  });
+
+  // Modal 1: Input Manual
+  document.getElementById('btnOpenManual').addEventListener('click', async () => {
+    document.getElementById('selectKegiatanGrid').value = getKegiatanAktif();
+    await populateKelasDropdownById('selectKelasGrid', '-- Pilih Kelas --');
+    const kelasHome = getKelasHomeAktif();
+    if (kelasHome) {
+      document.getElementById('selectKelasGrid').value = kelasHome;
+      await renderManualTable(kelasHome);
+    }
+    document.getElementById('modalManual').classList.remove('hidden');
+  });
+  document.getElementById('selectKegiatanGrid').addEventListener('change', () => renderManualTable(document.getElementById('selectKelasGrid').value));
+  document.getElementById('selectKelasGrid').addEventListener('change', (e) => renderManualTable(e.target.value));
+
+  document.getElementById('btnSaveGrid').addEventListener('click', async () => {
+    const checkedRadios = Array.from(document.querySelectorAll('#tbodyManualGrid input[type="radio"]:checked:not(:disabled)'));
+    if (checkedRadios.length === 0) {
+      await showPopup({ title: 'Belum Ada Pilihan', message: 'Pilih status kehadiran terlebih dahulu.', type: 'info', okText: 'Oke' });
+      return;
+    }
+    const kegiatan = document.getElementById('selectKegiatanGrid').value;
+    checkedRadios.forEach((radio) => catatAbsenUnified(radio.getAttribute('data-nisn'), radio.value, kegiatan, true));
+    await renderManualTable(document.getElementById('selectKelasGrid').value);
+    await updateCounters();
+    await showPopup({ title: 'Berhasil Disimpan!', message: `${checkedRadios.length} data absen baru masuk ke antrean.`, type: 'success', okText: 'Oke' });
+  });
+
+  // Modal 2: DATA
+  document.getElementById('btnData').addEventListener('click', async () => {
+    await populateKelasDropdownById('selectKelasData');
+    await renderSiswaData();
+    document.getElementById('modalData').classList.remove('hidden');
+  });
+  document.getElementById('selectKelasData').addEventListener('change', renderSiswaData);
+
+  // Modal 3: Belum
+  document.getElementById('btnBelum').addEventListener('click', async () => {
+    await renderBelum();
+    document.getElementById('modalBelum').classList.remove('hidden');
+  });
+
+  // Modal 4: Rekap
+  document.getElementById('btnRekap').addEventListener('click', async () => {
+    await populateKelasDropdownById('selectKelasRekap');
+    document.getElementById('searchRekap').value = '';
+    renderRekap();
+    document.getElementById('modalRekap').classList.remove('hidden');
+  });
+  document.getElementById('selectKelasRekap').addEventListener('change', renderRekap);
+  document.getElementById('searchRekap').addEventListener('input', renderRekap);
+
+  // Modal 7: Lihat Rekapan
+  document.getElementById('btnLihatRekapan').addEventListener('click', async () => {
+    await populateKelasDropdownById('selectKelasRekapan', '-- Pilih Kelas --');
+    const kelasHome = getKelasHomeAktif();
+    if (kelasHome) document.getElementById('selectKelasRekapan').value = kelasHome;
+    document.getElementById('selectKegiatanRekapan').value = getKegiatanAktif();
+    await renderTabelRekapanPopup();
+    document.getElementById('modalLihatRekapan').classList.remove('hidden');
+  });
+  document.getElementById('selectKelasRekapan').addEventListener('change', renderTabelRekapanPopup);
+  document.getElementById('selectKegiatanRekapan').addEventListener('change', renderTabelRekapanPopup);
+
+  // Tutup modal
+  document.querySelectorAll('[data-close]').forEach((btn) => {
+    btn.addEventListener('click', () => document.getElementById(btn.dataset.close).classList.add('hidden'));
+  });
+
+  // Tambah siswa manual
+  document.getElementById('formAddSiswa').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const nisn = document.getElementById('inputNisn').value.trim();
+    const nama = document.getElementById('inputNama').value.trim().toUpperCase();
+    const kelas = document.getElementById('inputKelas').value.trim().toUpperCase();
+    if (!nisn || !nama) return;
+
+    cacheSiswa[nisn] = { nisn, nama, kelas, jk: '', agama: '' };
+    simpanMasterLokal();
+    await saveSiswaIDB({ nisn, nama, kelas, jk: '', agama: '', descriptor: null });
+
+    e.target.reset();
+    await populateKelasHomeDropdown();
+    await populateKelasDropdownById('selectKelasData');
+    document.getElementById('selectKelasData').value = kelas;
+    await renderSiswaData();
+    await updateCounters();
+    await showPopup({ title: 'Berhasil Ditambahkan!', message: `Siswa ${nama} (${kelas}) tersimpan.`, type: 'success', okText: 'Oke' });
+  });
+
+  // Edit siswa
+  document.getElementById('formEditSiswa').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const nisn = document.getElementById('editSiswaNisn').value;
+    const nama = document.getElementById('editSiswaNama').value.trim().toUpperCase();
+    const kelas = document.getElementById('editSiswaKelas').value.trim().toUpperCase();
+    const jk = document.getElementById('editSiswaJk').value;
+    const agama = document.getElementById('editSiswaAgama').value;
+
+    cacheSiswa[nisn] = { nisn, nama, kelas, jk, agama };
+    simpanMasterLokal();
+    const existingIDB = (await getAllSiswaIDB()).find((s) => s.nisn === nisn);
+    await saveSiswaIDB({ nisn, nama, kelas, jk, agama, descriptor: existingIDB ? existingIDB.descriptor : null });
+
+    document.getElementById('modalEditSiswa').classList.add('hidden');
+    await populateKelasHomeDropdown();
+    await populateKelasDropdownById('selectKelasData');
+    await renderSiswaData();
+    await updateCounters();
+    await showPopup({ title: 'Data Diperbarui!', message: `Data ${nama} berhasil disimpan.`, type: 'success', okText: 'Oke' });
+  });
+
+  // Edit status absen
+  document.getElementById('formEditAbsen').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const idx = Number(document.getElementById('editAbsenIndex').value);
+    const newStatus = document.getElementById('editAbsenStatus').value;
+    const list = getAbsenHariIni();
+    if (!list[idx]) return;
+    list[idx].status = newStatus;
+    list[idx].jam = new Date().toLocaleTimeString('id-ID', { hour12: false });
+    saveAbsenHariIni(list);
+    document.getElementById('modalEditAbsen').classList.add('hidden');
+    renderRekap();
+    updateCounters();
+  });
+
+  // Import CSV
+  document.getElementById('csvInput').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const text = await file.text();
+    const lines = text.split(/\r?\n/).filter((l) => l.trim() !== '');
+    const existingIDB = await getAllSiswaIDB();
+    const existingMap = {};
+    existingIDB.forEach((s) => { existingMap[s.nisn] = s; });
+
+    let count = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const cols = lines[i].split(/[;,]/).map((c) => c.trim().replace(/^"|"$/g, ''));
+      if (cols.length < 2) continue;
+      if (i === 0 && cols[0].toUpperCase().includes('NISN')) continue;
+      const nisn = cols[0];
+      const nama = cols[1].toUpperCase();
+      const kelas = (cols[2] || '').toUpperCase();
+      const jk = (cols[3] || '').toUpperCase();
+      const agama = (cols[4] || '').toUpperCase();
+      const old = existingMap[nisn];
+
+      cacheSiswa[nisn] = { nisn, nama, kelas, jk, agama };
+      await saveSiswaIDB({ nisn, nama, kelas, jk, agama, descriptor: old ? old.descriptor : null });
+      count++;
+    }
+    simpanMasterLokal();
+    await populateKelasHomeDropdown();
+    await populateKelasDropdownById('selectKelasData');
+    await renderSiswaData();
+    await updateCounters();
+    await showPopup({ title: 'Import CSV Selesai!', message: `Berhasil mengimport ${count} data siswa.`, type: 'success', okText: 'Oke' });
+    e.target.value = '';
+  });
+
+  // Daftar wajah satu-satu
+  document.getElementById('facePhotoInput').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file || !targetNisnForPhoto) return;
+    if (!modelLoaded) {
+      await showPopup({ title: 'Tunggu Sebentar', message: 'Model AI belum selesai dimuat.', type: 'info', okText: 'Oke' });
+      return;
+    }
+    try {
+      const img = await faceapi.bufferToImage(file);
+      const detection = await faceapi
+        .detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.4 }))
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+      if (!detection) {
+        await showPopup({ title: 'Wajah Tidak Terdeteksi', message: 'Gunakan foto menghadap depan dengan cahaya cukup.', type: 'warn', okText: 'Tutup' });
+        return;
+      }
+      const list = await getAllSiswaIDB();
+      const siswa = list.find((s) => s.nisn === targetNisnForPhoto);
+      if (siswa) {
+        siswa.descriptor = Array.from(detection.descriptor);
+        await saveSiswaIDB(siswa);
+        await renderSiswaData();
+        await rebuildFaceMatcher();
+        await showPopup({ title: 'Wajah Terdaftar!', message: `Wajah ${siswa.nama} berhasil didaftarkan.`, type: 'success', okText: 'Oke' });
+      }
+    } catch (err) {
+      await showPopup({ title: 'Gagal Memproses Foto', message: err.message, type: 'warn', okText: 'Tutup' });
+    } finally {
+      e.target.value = '';
+      targetNisnForPhoto = null;
+    }
+  });
+
+  // Bulk import foto wajah
+  document.getElementById('bulkFaceInput').addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files);
+    if (files.length === 0) return;
+    if (!modelLoaded) {
+      await showPopup({ title: 'Tunggu Sebentar', message: 'Model AI belum selesai dimuat.', type: 'info', okText: 'Oke' });
+      e.target.value = '';
+      return;
+    }
+    const statusEl = document.getElementById('bulkStatus');
+    const allSiswa = await getAllSiswaIDB();
+    let berhasil = 0, gagal = 0, tidakCocok = 0;
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const nisnFile = file.name.replace(/\.[^/.]+$/, '').trim();
+      statusEl.textContent = `Memproses ${i + 1} / ${files.length}: ${file.name}...`;
+      const siswa = allSiswa.find((s) => s.nisn === nisnFile);
+      if (!siswa) { tidakCocok++; continue; }
+      try {
+        const img = await faceapi.bufferToImage(file);
+        const detection = await faceapi
+          .detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.4 }))
+          .withFaceLandmarks()
+          .withFaceDescriptor();
+        if (!detection) { gagal++; continue; }
+        siswa.descriptor = Array.from(detection.descriptor);
+        await saveSiswaIDB(siswa);
+        berhasil++;
+      } catch (err) {
+        gagal++;
+      }
+    }
+    await renderSiswaData();
+    await rebuildFaceMatcher();
+    statusEl.textContent = `Selesai! Berhasil: ${berhasil} | Gagal deteksi: ${gagal} | NISN tidak ditemukan: ${tidakCocok}`;
+    await showPopup({ title: 'Proses Foto Selesai!', message: `✓ Berhasil: ${berhasil}\n✗ Gagal deteksi wajah: ${gagal}\n? NISN tidak cocok: ${tidakCocok}`, type: 'success', okText: 'Oke' });
+    e.target.value = '';
+  });
+
+  // Reset hari ini
+  document.getElementById('btnClearAbsen').addEventListener('click', async () => {
+    const yakin = await showPopup({
+      title: 'Hapus Rekap Hari Ini?',
+      message: 'Yakin hapus semua rekap absen & antrean hari ini di HP?',
+      type: 'warn',
+      okText: 'Hapus',
+      cancelText: 'Batal'
+    });
+    if (yakin) {
+      saveAbsenHariIni([]);
+      simpanAntrean([]);
+      stopAutoSendTimer();
+      renderRekap();
+      await updateCounters();
+    }
+  });
+
+  // Backup JSON
+  document.getElementById('btnBackupJson').addEventListener('click', async () => {
+    const list = await getAllSiswaUnified();
+    const blob = new Blob([JSON.stringify(list, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `BACKUP_SISWA_${getTodayKey()}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  });
+
+  // Restore JSON
+  document.getElementById('restoreJsonInput').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const list = JSON.parse(await file.text());
+      for (const s of list) {
+        if (s.nisn && s.nama) {
+          cacheSiswa[s.nisn] = { nisn: s.nisn, nama: s.nama, kelas: s.kelas || '', jk: s.jk || '', agama: s.agama || '' };
+          await saveSiswaIDB(s);
+        }
+      }
+      simpanMasterLokal();
+      await populateKelasHomeDropdown();
+      await populateKelasDropdownById('selectKelasData');
+      await renderSiswaData();
+      await rebuildFaceMatcher();
+      await updateCounters();
+      await showPopup({ title: 'Restore Berhasil!', message: `Berhasil restore ${list.length} data siswa.`, type: 'success', okText: 'Oke' });
+    } catch (err) {
+      await showPopup({ title: 'File Tidak Valid', message: 'Pastikan file backup JSON benar.', type: 'warn', okText: 'Tutup' });
+    } finally {
+      e.target.value = '';
+    }
+  });
+});
