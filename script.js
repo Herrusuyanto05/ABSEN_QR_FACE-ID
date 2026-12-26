@@ -346,15 +346,11 @@ function formatKelasBicara(kelas) {
   if (!kelas) return '';
   let teks = String(kelas).trim().toUpperCase();
 
-  // Ganti Romawi di awal (XII -> dua belas, XI -> sebelas, X -> sepuluh)
   teks = teks.replace(/\bXII\b/g, 'dua belas ');
   teks = teks.replace(/\bXI\b/g, 'sebelas ');
   teks = teks.replace(/\bX\b/g, 'sepuluh ');
 
-  // Pisahkan huruf & angka (misal A1 -> A 1, B2 -> B 2)
   teks = teks.replace(/([A-Z])(\d)/g, '$1 $2').replace(/(\d)([A-Z])/g, '$1 $2');
-
-  // Ubah tiap digit jadi kata agar tidak dibaca "Asatu" / "Adua"
   teks = teks.replace(/\d/g, (d) => ` ${angkaKeKata(d)} `);
 
   return teks.replace(/\s+/g, ' ').trim();
@@ -362,7 +358,6 @@ function formatKelasBicara(kelas) {
 
 function normalisasiBacaanOtomatis(teks) {
   if (!teks) return '';
-  // Otomatis baca pola kelas seperti XII B2, XI A1, X C3 di dalam kalimat
   return String(teks).replace(/\b(XII|XI|X)(\s*[-_]?\s*[A-Z]?\s*\d*)\b/gi, (match) => {
     return formatKelasBicara(match);
   });
@@ -698,7 +693,7 @@ async function kirimKeSheets(isAuto = false) {
   if (!isAuto) {
     const jadi = await showPopup({
       title: 'Kirim ke Google Sheets?',
-      message: `Kirim ${antrean.length} data absen dari antrean ke Google Sheets?\n\nData yang sudah ada tidak akan ganda.`,
+      message: `Kirim ${antrean.length} data absen dari antrean ke Google Sheets?\n\nData yang sudah ada tidak akan digandakan.`,
       type: 'info',
       okText: 'Kirim',
       cancelText: 'Batal'
@@ -725,23 +720,55 @@ async function kirimKeSheets(isAuto = false) {
     });
   });
 
+  let totalInserted = 0;
+  let totalSkipped = 0;
+  let punyaHitunganServer = false;
+
   try {
     for (const keg of Object.keys(perKegiatan)) {
-      await panggilServer({
+      const itemsKeg = perKegiatan[keg];
+      const res = await panggilServer({
         action: 'simpanAbsenMassal',
-        payload: { kegiatan: keg, items: perKegiatan[keg] }
+        payload: { kegiatan: keg, items: itemsKeg }
       });
+
+      const inserted = (res && typeof res.inserted === 'number')
+        ? res.inserted
+        : (res && typeof res.added === 'number' ? res.added : null);
+
+      if (inserted !== null) {
+        punyaHitunganServer = true;
+        totalInserted += inserted;
+        totalSkipped += (res && typeof res.skipped === 'number')
+          ? res.skipped
+          : Math.max(0, itemsKeg.length - inserted);
+      } else {
+        totalInserted += itemsKeg.length;
+      }
     }
+
     simpanAntrean([]);
     localStorage.removeItem(STORAGE_KEY_HITUNG_SCAN);
-    setStatus(`BERHASIL! ${antrean.length} data terkirim ke Google Sheets ✓`);
+
+    const statusText = punyaHitunganServer
+      ? (totalInserted === 0
+          ? `0 terkirim (${totalSkipped} sudah ada di Sheet)`
+          : `${totalInserted} terkirim` + (totalSkipped > 0 ? ` (${totalSkipped} sudah ada)` : ''))
+      : `${totalInserted} data terkirim`;
+
+    setStatus(`SELESAI! ${statusText} ✓`);
     getarHP([80, 50, 80]);
-    ucapkanTeks(`Berhasil mengirim ${antrean.length} data absen`);
+    ucapkanTeks(totalInserted === 0 ? '0 terkirim, data sudah ada' : `Berhasil mengirim ${totalInserted} data absen`);
+
     if (!isAuto) {
       await showPopup({
-        title: 'Berhasil Dikirim!',
-        message: `${antrean.length} data absen berhasil dikirim ke Google Sheets.`,
-        type: 'success',
+        title: totalInserted === 0 ? '0 Terkirim' : 'Berhasil Dikirim!',
+        message: punyaHitunganServer
+          ? (totalInserted === 0
+              ? `0 terkirim. Semua ${totalSkipped} data sudah ada di Google Sheets.`
+              : `${totalInserted} data baru terkirim.` + (totalSkipped > 0 ? `\n${totalSkipped} data sudah ada (dilewati).` : ''))
+          : `${totalInserted} data absen diproses ke Google Sheets.`,
+        type: totalInserted === 0 ? 'info' : 'success',
         okText: 'Oke'
       });
     }
@@ -1167,7 +1194,6 @@ function startFaceScanningLoop() {
       if (bestMatch.label !== 'unknown') {
         const nisn = bestMatch.label;
         const now = Date.now();
-        // Cegah pemicu beruntun dalam 2.6 detik (selaras durasi popup), tapi TIDAK membatasi ulang absen
         if (nisn === lastFaceScanNisn && now - lastFaceScanTime < 2600) {
           label = 'Memproses...';
         } else {
@@ -1572,7 +1598,7 @@ function renderRekap() {
 }
 
 // =========================================
-// 11. EXPORT EXCEL & LIHAT REKAPAN
+// 11. EXPORT EXCEL (12 SHEET) & LIHAT REKAPAN
 // =========================================
 const NAMA_BULAN = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
 
@@ -1665,20 +1691,198 @@ async function renderTabelRekapanPopup() {
 
 async function downloadExcelRekap() {
   if (typeof XLSX === 'undefined') {
-    await showPopup({ title: 'Excel Belum Siap', message: 'Library Excel (SheetJS) belum termuat.', type: 'warn', okText: 'Tutup' });
+    await showPopup({
+      title: 'Excel Belum Siap',
+      message: 'Library Excel (SheetJS) belum termuat.',
+      type: 'warn',
+      okText: 'Tutup'
+    });
     return;
   }
-  const siswaList = (await getAllSiswaUnified()).sort((a, b) => (a.kelas || '').localeCompare(b.kelas || '') || a.nama.localeCompare(b.nama));
+
+  const siswaList = (await getAllSiswaUnified()).sort((a, b) =>
+    String(a.kelas || '').localeCompare(String(b.kelas || '')) ||
+    String(a.nama || '').localeCompare(String(b.nama || ''))
+  );
   const allRecords = getAllAbsenRecords();
   const wb = XLSX.utils.book_new();
 
+  // 1. MASTER SISWA
   const masterRows = [['NISN', 'NAMA', 'KELAS', 'L/P', 'AGAMA']];
-  siswaList.forEach((s) => masterRows.push([s.nisn, s.nama, s.kelas || '', s.jk || '', s.agama || '']));
+  siswaList.forEach((s) => {
+    masterRows.push([s.nisn, s.nama || '', s.kelas || '', s.jk || '', s.agama || '']);
+  });
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(masterRows), 'MASTER SISWA');
 
+  // 2. HASIL ABSEN
   const hasilRows = [['TANGGAL', 'JAM', 'NISN', 'NAMA', 'KELAS', 'KEGIATAN', 'STATUS']];
-  allRecords.forEach((r) => hasilRows.push([r.tanggal, r.jam, r.nisn, r.nama, r.kelas, r.kegiatan, r.status]));
+  allRecords.forEach((r) => {
+    hasilRows.push([
+      r.tanggal || '',
+      r.jam || '',
+      r.nisn || '',
+      r.nama || '',
+      r.kelas || '',
+      r.kegiatan || '',
+      r.status || ''
+    ]);
+  });
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(hasilRows), 'HASIL ABSEN');
+
+  // 3-8. 6 SHEET KEGIATAN (urut kebawah per siswa & bulan, grid 1-31, total di ujung kanan)
+  const daftarKegiatan = [
+    'PIKET HARIAN',
+    'LITERASI',
+    'GERTAZ',
+    'MATEMATIKA',
+    'SHALAT DZUHUR',
+    'SHALAT ASHAR'
+  ];
+
+  const now = new Date();
+  const bulanBerjalan = NAMA_BULAN[now.getMonth()];
+  const tahunBulanBerjalan = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+
+  const siswaMetaMap = {};
+  siswaList.forEach((s) => {
+    siswaMetaMap[String(s.nisn).trim()] = s;
+  });
+
+  const buatRekapBulanan = (recordsKeg, isShalat, isPiket) => {
+    const grup = new Map();
+
+    recordsKeg.forEach((r) => {
+      const tgl = String(r.tanggal || '').trim();
+      const parts = tgl.split('-');
+      const ym = parts.length >= 2 ? `${parts[0]}-${parts[1]}` : tahunBulanBerjalan;
+      const dayNum = parts.length === 3 ? parseInt(parts[2], 10) : 0;
+      const namaBulan = getNamaBulanFromDate(tgl) || bulanBerjalan;
+      const bulanLabel = parts.length === 3 ? `${namaBulan} ${parts[0]}` : namaBulan;
+
+      const nisn = String(r.nisn || '').trim();
+      if (!nisn) return;
+
+      const meta = siswaMetaMap[nisn] || {};
+      const nama = String(r.nama || meta.nama || `NISN: ${nisn}`).trim();
+      const kelas = String(r.kelas || meta.kelas || '').trim().toUpperCase();
+      const key = `${ym}|${nisn}`;
+
+      if (!grup.has(key)) {
+        grup.set(key, {
+          ym,
+          bulanLabel,
+          nisn,
+          nama,
+          kelas,
+          days: {},
+          H: 0, S: 0, I: 0, A: 0, T: 0, HAID: 0, TS: 0
+        });
+      }
+
+      const rowObj = grup.get(key);
+      const st = String(r.status || '').toUpperCase();
+      const code = statusToCode(st);
+
+      if (dayNum >= 1 && dayNum <= 31) {
+        rowObj.days[dayNum] = code;
+      }
+
+      if (code === 'H') rowObj.H++;
+      else if (code === 'S') rowObj.S++;
+      else if (code === 'I') rowObj.I++;
+      else if (code === 'A') rowObj.A++;
+      else if (code === 'T') rowObj.T++;
+      else if (code === 'HAID') rowObj.HAID++;
+      else if (code === 'TS') rowObj.TS++;
+    });
+
+    const sortedRows = Array.from(grup.values()).sort((a, b) =>
+      a.ym.localeCompare(b.ym) ||
+      a.kelas.localeCompare(b.kelas) ||
+      a.nama.localeCompare(b.nama)
+    );
+
+    const dayHeaders = Array.from({ length: 31 }, (_, i) => String(i + 1));
+    const tailHeaders = isShalat
+      ? ['H', 'S', 'I', 'A', 'HAID', 'TS']
+      : (isPiket ? ['H', 'S', 'I', 'A', 'T'] : ['H', 'S', 'I', 'A']);
+
+    const aoa = [['NO', 'NISN', 'NAMA', 'KELAS', 'BULAN', ...dayHeaders, ...tailHeaders]];
+
+    sortedRows.forEach((item, idx) => {
+      const dayCells = dayHeaders.map((d) => item.days[parseInt(d, 10)] || '');
+      const tailCells = isShalat
+        ? [item.H, item.S, item.I, item.A, item.HAID, item.TS]
+        : (isPiket ? [item.H, item.S, item.I, item.A, item.T] : [item.H, item.S, item.I, item.A]);
+
+      aoa.push([idx + 1, item.nisn, item.nama, item.kelas, item.bulanLabel, ...dayCells, ...tailCells]);
+    });
+
+    return { aoa, rows: sortedRows };
+  };
+
+  const rekapPerKegiatan = {};
+
+  daftarKegiatan.forEach((keg) => {
+    const isShalat = isKegiatanShalat(keg);
+    const isPiket = keg === 'PIKET HARIAN';
+    const recKeg = allRecords.filter((r) => String(r.kegiatan || '').toUpperCase() === keg);
+
+    const hasil = buatRekapBulanan(recKeg, isShalat, isPiket);
+    rekapPerKegiatan[keg] = hasil.rows;
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(hasil.aoa), keg.slice(0, 31));
+  });
+
+  // 9-12. 4 SHEET TOTAL BULANAN TERPISAH
+  const buildTotalSheet = (sheetName, kegiatan, isShalat, isPiket) => {
+    const semuaRows = rekapPerKegiatan[kegiatan] || [];
+    const rowsBulanIni = semuaRows.filter((r) => r.ym === tahunBulanBerjalan);
+    const sumber = rowsBulanIni.length > 0 ? rowsBulanIni : semuaRows;
+
+    const mapSiswa = new Map();
+    sumber.forEach((r) => {
+      const key = `${r.kelas}|${r.nisn}`;
+      if (!mapSiswa.has(key)) {
+        mapSiswa.set(key, {
+          nisn: r.nisn,
+          nama: r.nama,
+          kelas: r.kelas,
+          bulan: r.bulanLabel,
+          H: 0, S: 0, I: 0, A: 0, T: 0, HAID: 0, TS: 0
+        });
+      }
+      const acc = mapSiswa.get(key);
+      acc.H += r.H;
+      acc.S += r.S;
+      acc.I += r.I;
+      acc.A += r.A;
+      acc.T += r.T;
+      acc.HAID += r.HAID;
+      acc.TS += r.TS;
+    });
+
+    const tailHeaders = isShalat
+      ? ['H', 'S', 'I', 'A', 'HAID', 'TS']
+      : (isPiket ? ['H', 'S', 'I', 'A', 'T'] : ['H', 'S', 'I', 'A']);
+
+    const aoa = [['NO', 'NISN', 'NAMA', 'KELAS', 'BULAN', ...tailHeaders]];
+
+    Array.from(mapSiswa.values())
+      .sort((a, b) => a.kelas.localeCompare(b.kelas) || a.nama.localeCompare(b.nama))
+      .forEach((item, idx) => {
+        const tailCells = isShalat
+          ? [item.H, item.S, item.I, item.A, item.HAID, item.TS]
+          : (isPiket ? [item.H, item.S, item.I, item.A, item.T] : [item.H, item.S, item.I, item.A]);
+        aoa.push([idx + 1, item.nisn, item.nama, item.kelas, item.bulan, ...tailCells]);
+      });
+
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), sheetName);
+  };
+
+  buildTotalSheet('TotalPiketHarian', 'PIKET HARIAN', false, true);
+  buildTotalSheet('TotalMtk', 'MATEMATIKA', false, false);
+  buildTotalSheet('TotalShalatDzuhur', 'SHALAT DZUHUR', true, false);
+  buildTotalSheet('TotalShalatAshar', 'SHALAT ASHAR', true, false);
 
   XLSX.writeFile(wb, `ABSEN_${activeMode.toUpperCase()}_${getTodayKey()}.xlsx`);
 }
