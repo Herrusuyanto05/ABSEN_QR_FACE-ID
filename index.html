@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>ABSENSI DIGITAL - PAK HERRU SUYANTO, S.Pd.</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body data-mode="qr">
+  <main class="app-shell">
+    <section class="main-card" id="mainCard">
+      <!-- Switch kecil di sudut kiri atas tanpa menyentuh judul -->
+      <button type="button" id="btnSwitchMode" class="mode-switch-pill" aria-label="Pindah mode absensi">
+        <span class="mode-switch-icon" id="switchModeIcon">☺</span>
+        <span id="switchModeLabel">FACE-ID</span>
+      </button>
+
+      <!-- Header tengah (judul berubah sesuai mode) -->
+      <header class="card-header">
+        <h1 class="brand-title">ABSENSI DIGITAL</h1>
+        <div class="mode-subtitle" id="modeSubtitle">(BARCODE)</div>
+        <div class="teacher-name">PAK HERRU SUYANTO, S.Pd.</div>
+        <div class="ai-status-badge hidden" id="aiStatusBadge">Memuat model AI...</div>
+      </header>
+
+      <!-- Dropdown Kegiatan & Kelas -->
+      <div class="filter-row">
+        <div class="filter-group">
+          <label for="selectKegiatan">Pilih Kegiatan:</label>
+          <select id="selectKegiatan">
+            <option value="PIKET HARIAN">PIKET HARIAN</option>
+            <option value="MATEMATIKA">MATEMATIKA</option>
+            <option value="SHALAT DZUHUR">SHALAT DZUHUR</option>
+            <option value="SHALAT ASHAR">SHALAT ASHAR</option>
+            <option value="LITERASI">LITERASI</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <label for="selectKelas">Kelas:</label>
+          <select id="selectKelas">
+            <option value="SEMUA">Semua Kelas</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Kotak Kamera & Kontrol Scan -->
+      <div class="scanner-box">
+        <button type="button" id="btnInfo" class="info-btn" title="Informasi">i</button>
+
+        <div class="viewport-wrap" id="viewportWrap">
+          <div id="qrReaderContainer" class="viewport-layer"></div>
+          <video id="faceVideo" class="viewport-layer hidden" playsinline muted></video>
+          <canvas id="faceOverlay" class="viewport-layer hidden"></canvas>
+          <div id="idlePlaceholder" class="idle-placeholder">
+            <div id="qrIdleGraphic" class="idle-graphic">📱</div>
+            <div id="faceIdleGraphic" class="idle-graphic hidden">🧑</div>
+          </div>
+        </div>
+
+        <select id="cameraSelect" class="camera-select">
+          <option value="">Memuat kamera...</option>
+        </select>
+
+        <button type="button" id="btnToggleScan" class="btn-scan">Start Scanning</button>
+        <button type="button" id="btnScanImage" class="link-scan-file">Scan an Image File</button>
+        <input type="file" id="fileScanInput" accept="image/*" class="hidden" />
+      </div>
+
+      <!-- Status Scan -->
+      <div id="scanStatusBox" class="status-box">Menunggu hasil scan...</div>
+
+      <!-- Aksi Tengah -->
+      <div class="action-row">
+        <button type="button" id="btnInputManual" class="btn-dark-green">INPUT MANUAL</button>
+        <button type="button" id="btnKirimAntrean" class="btn-red-queue">KIRIM</button>
+      </div>
+
+      <!-- Footer -->
+      <footer class="card-footer">
+        <div>©HERRU SUYANTO, S.Pd.</div>
+        <div>ABSEN DIGITAL MODERN 2026</div>
+      </footer>
+    </section>
+  </main>
+
+  <!-- Baris Tombol Bawah -->
+  <nav class="bottom-nav">
+    <button type="button" id="btnOpenBelum" class="nav-btn nav-blue">Belum (0)</button>
+    <button type="button" id="btnOpenData" class="nav-btn nav-green">DATA</button>
+    <button type="button" id="btnOpenRekap" class="nav-btn nav-orange">Rekap (0)</button>
+  </nav>
+
+  <!-- Modal: Kelola DATA & Rekap -->
+  <div id="modalData" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Kelola DATA &amp; Rekap</h2>
+        <button type="button" class="modal-close" data-close="modalData">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="panel-box">
+          <h3>1. Import Data Master CSV</h3>
+          <p class="panel-desc">(NISN,NAMA,KELAS[,L/P,AGAMA])</p>
+          <input type="file" id="csvMasterInput" accept=".csv,text/csv" />
+        </div>
+
+        <div class="panel-box hidden" id="faceBulkPanel">
+          <h3>2. Import Banyak Foto Wajah Sekaligus</h3>
+          <p class="panel-desc">Nama file foto harus sesuai NISN (contoh: 0098439552.jpg).</p>
+          <input type="file" id="faceBulkInput" accept="image/*" multiple />
+        </div>
+
+        <div class="panel-box">
+          <h3 id="backupSectionTitle">3. Rekap Excel, Lihat Rekapan &amp; Backup Data</h3>
+          <div class="grid-2">
+            <button type="button" id="btnDataLihatRekap" class="btn-orange">Lihat Rekapan</button>
+            <button type="button" id="btnDataExportExcel" class="btn-green">Download Excel (.xlsx)</button>
+            <button type="button" id="btnBackupJson" class="btn-blue">Backup (.json)</button>
+            <button type="button" id="btnRestoreJson" class="btn-blue">Restore</button>
+            <input type="file" id="restoreJsonInput" accept=".json,application/json" class="hidden" />
+          </div>
+        </div>
+
+        <div class="panel-box">
+          <h3>4. Update Aplikasi (Hapus Cache)</h3>
+          <p class="panel-desc">Klik jika tampilan belum berubah. <strong>Aman:</strong> data siswa &amp; rekap tidak akan terhapus.</p>
+          <button type="button" id="btnClearCache" class="btn-red full-width">↻ Hapus Cache &amp; Muat Ulang</button>
+        </div>
+
+        <div class="panel-box">
+          <h3>5. Tambah Siswa Manual</h3>
+          <div class="grid-2">
+            <input type="text" id="addSiswaNisn" placeholder="NISN" inputmode="numeric" />
+            <input type="text" id="addSiswaNama" placeholder="Nama" />
+            <input type="text" id="addSiswaKelas" placeholder="Kelas" />
+            <button type="button" id="btnAddSiswa" class="btn-green">+ Tambah</button>
+          </div>
+        </div>
+
+        <div class="panel-box">
+          <h3>6. Lihat dan Edit Data</h3>
+          <select id="editDataKelasSelect" class="full-input">
+            <option value="">-- Pilih Kelas --</option>
+          </select>
+          <div id="editDataList" class="list-container"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Rekap Absen Hari Ini -->
+  <div id="modalRekap" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Rekap Absen Hari Ini</h2>
+        <button type="button" class="modal-close" data-close="modalRekap">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="grid-2">
+          <button type="button" id="btnRekapExportExcel" class="btn-green">Download Excel (.xlsx)</button>
+          <button type="button" id="btnResetHariIni" class="btn-red">Reset Hari Ini</button>
+        </div>
+        <div class="grid-2 top-gap">
+          <select id="rekapKelasFilter">
+            <option value="">-- Pilih Kelas --</option>
+          </select>
+          <input type="search" id="rekapSearchInput" placeholder="Cari nama siswa..." />
+        </div>
+        <div id="rekapListContainer" class="list-container">
+          <p class="empty-note">Pilih kelas terlebih dahulu untuk menampilkan data rekap.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Siswa Belum Absen -->
+  <div id="modalBelum" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Siswa Belum Absen</h2>
+        <button type="button" class="modal-close" data-close="modalBelum">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="belumMetaInfo" class="meta-bar">Kegiatan: - | Kelas: -</div>
+        <div id="belumListContainer" class="list-container"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Input Absen Manual -->
+  <div id="modalManual" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Input Absen Manual</h2>
+        <button type="button" class="modal-close" data-close="modalManual">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="filter-stack">
+          <label for="manualKegiatanSelect">Pilih Kegiatan:</label>
+          <select id="manualKegiatanSelect" class="full-input"></select>
+          <label for="manualKelasSelect">Pilih Kelas:</label>
+          <select id="manualKelasSelect" class="full-input">
+            <option value="">-- Pilih Kelas --</option>
+          </select>
+        </div>
+        <div class="manual-table-head">
+          <span>No</span>
+          <span>Nama Siswa</span>
+          <span>Status Kehadiran</span>
+        </div>
+        <div id="manualRowsContainer" class="list-container"></div>
+        <button type="button" id="btnSimpanManualSemua" class="btn-dark-green full-width top-gap">SIMPAN SEMUA DATA</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Popup Notifikasi Foto Siswa -->
+  <div id="popupNotif" class="notif-toast hidden">
+    <img id="notifFoto" src="foto/default-gray.svg" alt="Foto Siswa" />
+    <div class="notif-text">
+      <strong id="notifNama">-</strong>
+      <span id="notifMeta">-</span>
+    </div>
+  </div>
+
+  <script src="script.js" defer></script>
+</body>
+</html>
