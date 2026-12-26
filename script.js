@@ -30,8 +30,10 @@ let modelLoaded = false;
 let stream = null;
 let scanInterval = null;
 let faceMatcher = null;
-let cooldownMap = {};
 let lastUnknownNotif = 0;
+let lastFaceScanNisn = '';
+let lastFaceScanTime = 0;
+let isFaceProcessing = false;
 let targetNisnForPhoto = null;
 let isSendingSheets = false;
 let isAutoIndexingFaces = false;
@@ -282,7 +284,7 @@ async function syncMasterFromAppsScript(showFeedback = false) {
 }
 
 // =========================================
-// 3. HELPER, FOTO XII B2 & POPUP SAMA
+// 3. HELPER, FOTO XII B2, BACAAN KELAS & POPUP SAMA
 // =========================================
 function getarHP(pola) {
   if ('vibrate' in navigator) {
@@ -332,13 +334,48 @@ function formatNamaBicara(nama) {
   return String(nama).toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase()).trim();
 }
 
+function angkaKeKata(digit) {
+  const map = {
+    '0': 'nol', '1': 'satu', '2': 'dua', '3': 'tiga', '4': 'empat',
+    '5': 'lima', '6': 'enam', '7': 'tujuh', '8': 'delapan', '9': 'sembilan'
+  };
+  return map[digit] || digit;
+}
+
+function formatKelasBicara(kelas) {
+  if (!kelas) return '';
+  let teks = String(kelas).trim().toUpperCase();
+
+  // Ganti Romawi di awal (XII -> dua belas, XI -> sebelas, X -> sepuluh)
+  teks = teks.replace(/\bXII\b/g, 'dua belas ');
+  teks = teks.replace(/\bXI\b/g, 'sebelas ');
+  teks = teks.replace(/\bX\b/g, 'sepuluh ');
+
+  // Pisahkan huruf & angka (misal A1 -> A 1, B2 -> B 2)
+  teks = teks.replace(/([A-Z])(\d)/g, '$1 $2').replace(/(\d)([A-Z])/g, '$1 $2');
+
+  // Ubah tiap digit jadi kata agar tidak dibaca "Asatu" / "Adua"
+  teks = teks.replace(/\d/g, (d) => ` ${angkaKeKata(d)} `);
+
+  return teks.replace(/\s+/g, ' ').trim();
+}
+
+function normalisasiBacaanOtomatis(teks) {
+  if (!teks) return '';
+  // Otomatis baca pola kelas seperti XII B2, XI A1, X C3 di dalam kalimat
+  return String(teks).replace(/\b(XII|XI|X)(\s*[-_]?\s*[A-Z]?\s*\d*)\b/gi, (match) => {
+    return formatKelasBicara(match);
+  });
+}
+
 function ucapkanTeks(teks) {
   if (!teks || !('speechSynthesis' in window)) return;
   try {
+    const teksSiap = normalisasiBacaanOtomatis(teks);
     window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(teks);
+    const utter = new SpeechSynthesisUtterance(teksSiap);
     utter.lang = 'id-ID';
-    utter.rate = 0.98;
+    utter.rate = 0.96;
     const voices = window.speechSynthesis.getVoices() || [];
     const idVoice = voices.find((v) => v.lang && v.lang.toLowerCase().includes('id'));
     if (idVoice) utter.voice = idVoice;
@@ -487,10 +524,11 @@ function catatAbsenUnified(siswaOrNisn, status = 'HADIR', kegiatanOverride = nul
   const kelasSiswa = String(siswa.kelas || '').trim().toUpperCase();
 
   if (!silent && kelasHome !== '' && kelasSiswa && kelasSiswa !== kelasHome) {
+    const kelasBicara = formatKelasBicara(kelasHome);
     const pesanTolak = `${siswa.nama || nisnStr} kamu bukan anggota ${kelasHome}`;
     setStatus(pesanTolak, true);
     getarHP([120, 60, 120]);
-    ucapkanTeks(`${formatNamaBicara(siswa.nama) || nisnStr} kamu bukan anggota ${kelasHome}`);
+    ucapkanTeks(`${formatNamaBicara(siswa.nama) || nisnStr} kamu bukan anggota kelas ${kelasBicara}`);
     tampilkanPopupScan(nisnStr, pesanTolak, false, siswa);
     if (activeMode === 'qr') jalankanEfek('boom');
     return false;
@@ -738,8 +776,64 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // =========================================
-// 7. ENGINE QR / BARCODE
+// 7. ENGINE QR / BARCODE & LOGIKA ABSEN BERSAMA
 // =========================================
+function prosesHasilAbsen(nisn, siswaData = null, isFace = false) {
+  const kegiatan = getKegiatanAktif();
+  const kelasHome = getKelasHomeAktif();
+  const nisnBersih = String(nisn).trim();
+  const dataSiswa = siswaData || cacheSiswa[nisnBersih];
+  const namaTampil = dataSiswa && dataSiswa.nama ? dataSiswa.nama : nisnBersih;
+  const namaBicara = dataSiswa && dataSiswa.nama ? formatNamaBicara(dataSiswa.nama) : '';
+  const kelasSiswa = dataSiswa ? String(dataSiswa.kelas || '').trim().toUpperCase() : '';
+
+  if (kelasHome !== '' && dataSiswa && kelasSiswa !== kelasHome) {
+    const kelasBicara = formatKelasBicara(kelasHome);
+    const pesanTolak = `${namaTampil} kamu bukan anggota ${kelasHome}`;
+    setStatus(pesanTolak, true);
+    getarHP([120, 60, 120]);
+    ucapkanTeks(`${namaBicara || nisnBersih} kamu bukan anggota kelas ${kelasBicara}`);
+    tampilkanPopupScan(nisnBersih, pesanTolak, false, dataSiswa);
+    if (!isFace) jalankanEfek('boom');
+    return { status: 'wrong_class', label: namaTampil };
+  }
+
+  if (cekSudahAbsen(nisnBersih, kegiatan)) {
+    const ke = tambahHitungScan(nisnBersih, kegiatan);
+    let pesanLayar = `SUDAH ABSEN (${ke}x) - ${kegiatan}`;
+    let teksSuara = '';
+    let jenisEfek = 'boom';
+
+    if (ke >= 2 && ke <= 5) {
+      pesanLayar = `STOP! Sudah Absen ${ke}x - ${kegiatan}`;
+      teksSuara = namaBicara ? `Stop, berhenti ${namaBicara}, kamu sudah absen ${ke} kali` : `Stop, berhenti, kamu sudah absen ${ke} kali`;
+      jenisEfek = 'boom';
+    } else if (ke >= 6) {
+      pesanLayar = `WOI! Sudah Absen ${ke}x - ${kegiatan}`;
+      teksSuara = namaBicara ? `Woi, ${namaBicara}, kamu sudah absen ${ke} kali` : `Woi, kamu sudah absen ${ke} kali`;
+      jenisEfek = 'api';
+    } else {
+      teksSuara = namaBicara ? `Sudah Absen ${namaBicara}` : 'Sudah Absen';
+    }
+
+    setStatus(pesanLayar, true);
+    getarHP([100, 80, 100]);
+    ucapkanTeks(teksSuara);
+    tampilkanPopupScan(nisnBersih, pesanLayar, false, dataSiswa);
+    if (!isFace) jalankanEfek(jenisEfek);
+    return { status: 'duplicate', label: namaTampil };
+  }
+
+  catatAbsenUnified(dataSiswa || nisnBersih, 'HADIR', kegiatan, false);
+  const pesan = `TERSIMPAN LOKAL - ${kegiatan}`;
+  setStatus(pesan, false);
+  getarHP(150);
+  ucapkanTeks(namaBicara ? `${namaBicara} Berhasil Absen` : 'Berhasil Absen');
+  tampilkanPopupScan(nisnBersih, pesan, true, dataSiswa);
+  if (!isFace) jalankanEfek('petasan');
+  return { status: 'saved', label: namaTampil };
+}
+
 function hapusTeksSelectCamera() {
   const reader = document.getElementById('reader');
   if (!reader) return;
@@ -772,53 +866,9 @@ function onScanSuccess(decodedText) {
   if (scanner) { try { scanner.pause(); } catch (e) {} }
   stopAutoSendTimer();
 
-  const kegiatan = getKegiatanAktif();
-  const kelasHome = getKelasHomeAktif();
   const nisnBersih = String(decodedText).trim();
   const dataSiswa = cacheSiswa[nisnBersih];
-  const namaTampil = dataSiswa && dataSiswa.nama ? dataSiswa.nama : nisnBersih;
-  const namaBicara = dataSiswa && dataSiswa.nama ? formatNamaBicara(dataSiswa.nama) : '';
-  const kelasSiswa = dataSiswa ? String(dataSiswa.kelas || '').trim().toUpperCase() : '';
-
-  if (kelasHome !== '' && dataSiswa && kelasSiswa !== kelasHome) {
-    const pesanTolak = `${namaTampil} kamu bukan anggota ${kelasHome}`;
-    setStatus(pesanTolak, true);
-    getarHP([120, 60, 120]);
-    ucapkanTeks(`${namaBicara || nisnBersih} kamu bukan anggota ${kelasHome}`);
-    tampilkanPopupScan(nisnBersih, pesanTolak, false, dataSiswa);
-    jalankanEfek('boom');
-  } else if (cekSudahAbsen(nisnBersih, kegiatan)) {
-    const ke = tambahHitungScan(nisnBersih, kegiatan);
-    let pesanLayar = `SUDAH ABSEN (${ke}x) - ${kegiatan}`;
-    let teksSuara = '';
-    let jenisEfek = 'boom';
-
-    if (ke >= 2 && ke <= 5) {
-      pesanLayar = `STOP! Sudah Absen ${ke}x - ${kegiatan}`;
-      teksSuara = namaBicara ? `Stop, berhenti ${namaBicara}, kamu sudah absen ${ke} kali` : `Stop, berhenti, kamu sudah absen ${ke} kali`;
-      jenisEfek = 'boom';
-    } else if (ke >= 6) {
-      pesanLayar = `WOI! Sudah Absen ${ke}x - ${kegiatan}`;
-      teksSuara = namaBicara ? `Woi, ${namaBicara}, kamu sudah absen ${ke} kali` : `Woi, kamu sudah absen ${ke} kali`;
-      jenisEfek = 'api';
-    } else {
-      teksSuara = namaBicara ? `Sudah Absen ${namaBicara}` : 'Sudah Absen';
-    }
-
-    setStatus(pesanLayar, true);
-    getarHP([100, 80, 100]);
-    ucapkanTeks(teksSuara);
-    tampilkanPopupScan(nisnBersih, pesanLayar, false, dataSiswa);
-    jalankanEfek(jenisEfek);
-  } else {
-    catatAbsenUnified(dataSiswa || nisnBersih, 'HADIR', kegiatan, false);
-    const pesan = `TERSIMPAN LOKAL - ${kegiatan}`;
-    setStatus(pesan, false);
-    getarHP(150);
-    ucapkanTeks(namaBicara ? `${namaBicara} Berhasil Absen` : 'Berhasil Absen');
-    tampilkanPopupScan(nisnBersih, pesan, true, dataSiswa);
-    jalankanEfek('petasan');
-  }
+  prosesHasilAbsen(nisnBersih, dataSiswa, false);
 
   setTimeout(() => {
     tutupPopupScan();
@@ -1093,7 +1143,7 @@ function startFaceScanningLoop() {
   const overlay = document.getElementById('overlay');
 
   scanInterval = setInterval(async () => {
-    if (activeMode !== 'face' || !modelLoaded || video.paused || video.ended) return;
+    if (activeMode !== 'face' || !modelLoaded || isFaceProcessing || video.paused || video.ended) return;
 
     const displaySize = { width: video.clientWidth, height: video.clientHeight };
     if (displaySize.width === 0 || displaySize.height === 0) return;
@@ -1117,26 +1167,23 @@ function startFaceScanningLoop() {
       if (bestMatch.label !== 'unknown') {
         const nisn = bestMatch.label;
         const now = Date.now();
-        if (!cooldownMap[nisn] || now - cooldownMap[nisn] > 4000) {
-          cooldownMap[nisn] = now;
-          const list = await getAllSiswaIDB();
-          const siswa = list.find((s) => s.nisn === nisn);
-          if (siswa) {
-            label = siswa.nama;
-            const kegiatan = getKegiatanAktif();
-            const sudah = cekSudahAbsen(nisn, kegiatan);
-            const ok = catatAbsenUnified(siswa, 'HADIR', kegiatan, false);
-            if (ok) {
-              getarHP(150);
-              ucapkanTeks(`${formatNamaBicara(siswa.nama)} Berhasil Absen`);
-              tampilkanPopupScan(nisn, `TERSIMPAN LOKAL - ${kegiatan}`, true, siswa);
-            } else if (sudah) {
-              const ke = tambahHitungScan(nisn, kegiatan);
-              tampilkanPopupScan(nisn, `SUDAH ABSEN (${ke}x) - ${kegiatan}`, false, siswa);
-            }
-          }
+        // Cegah pemicu beruntun dalam 2.6 detik (selaras durasi popup), tapi TIDAK membatasi ulang absen
+        if (nisn === lastFaceScanNisn && now - lastFaceScanTime < 2600) {
+          label = 'Memproses...';
         } else {
-          label = 'Terdeteksi ✓';
+          isFaceProcessing = true;
+          lastFaceScanNisn = nisn;
+          lastFaceScanTime = now;
+          try {
+            const list = await getAllSiswaIDB();
+            const siswa = list.find((s) => s.nisn === nisn);
+            if (siswa) {
+              const hasil = prosesHasilAbsen(nisn, siswa, true);
+              label = hasil.label || siswa.nama;
+            }
+          } finally {
+            setTimeout(() => { isFaceProcessing = false; }, 1200);
+          }
         }
       } else {
         triggerUnknownFaceNotif();
@@ -1175,8 +1222,7 @@ async function scanFromFile(file) {
     const list = await getAllSiswaIDB();
     const siswa = list.find((s) => s.nisn === bestMatch.label);
     if (siswa) {
-      const ok = catatAbsenUnified(siswa, 'HADIR', getKegiatanAktif(), false);
-      if (ok) tampilkanPopupScan(siswa.nisn, `TERSIMPAN LOKAL - ${getKegiatanAktif()}`, true, siswa);
+      prosesHasilAbsen(siswa.nisn, siswa, true);
     }
   } catch (err) {
     await showPopup({ title: 'Gagal Memproses Gambar', message: err.message, type: 'warn', okText: 'Tutup' });
