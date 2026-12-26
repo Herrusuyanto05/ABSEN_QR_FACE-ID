@@ -975,5 +975,9 @@
     populateClassSelects();
     refreshCounters();
     await applyMode(state.mode, { fromSwitch: false });
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    }
   });
 })();
