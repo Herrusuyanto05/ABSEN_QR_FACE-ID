@@ -1,10 +1,11 @@
-const CACHE_NAME = "absen-qr-face-v1";
+const CACHE_NAME = "absen-qr-face-v2";
 const ASSETS = [
   "./",
   "./index.html",
   "./style.css",
   "./script.js",
   "./manifest.json",
+  "./icon.png",
   "./foto/default-gray.svg"
 ];
 
