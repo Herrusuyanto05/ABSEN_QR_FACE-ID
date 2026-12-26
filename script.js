@@ -292,9 +292,7 @@
       saveJson(STORAGE_KEYS.MASTER, state.master);
       populateClassSelects();
       refreshCounters();
-    } catch {
-      // tetap pakai master lokal jika offline
-    }
+    } catch {}
   }
 
   async function kirimKeAppsScript(isAuto = false) {
@@ -309,7 +307,7 @@
     if (!isAuto) {
       const yakin = await showPopup({
         title: "Kirim ke Google Sheets?",
-        message: `Kirim ${state.queue.length} data absen ke Google Sheets (HASIL ABSEN) & lanjutkan ke Fonnte?`,
+        message: `Kirim ${state.queue.length} data absen ke Google Sheets (HASIL ABSEN)?`,
         type: "info",
         okText: "Kirim",
         cancelText: "Batal"
@@ -405,9 +403,7 @@
     el.qrReaderContainer.classList.add("hidden");
     el.idlePlaceholder.classList.remove("hidden");
 
-    if (triggerTimer) {
-      startAutoSendTimer();
-    }
+    if (triggerTimer) startAutoSendTimer();
   }
 
   async function enumerateCameras(preferFacing) {
