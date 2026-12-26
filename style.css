@@ -59,12 +59,13 @@ body[data-mode="face"] .main-card {
 /* Header & Tombol Switch Mode */
 .app-header {
   position: relative;
+  padding-top: 24px;
 }
 
 .mode-switch-btn {
   position: absolute;
-  top: 0;
-  left: 0;
+  top: -8px;
+  left: -4px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
