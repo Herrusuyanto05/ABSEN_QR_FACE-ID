@@ -13,7 +13,7 @@
   const FOTO_CONFIG = {
     folder: "foto",
     fallback: "foto/default-gray.svg",
-    kelasBinaan: new Set(["XII B2", "XII C2"])
+    kelasBinaan: new Set(["XII B2"])
   };
 
   const KEGIATAN_DEFAULT = [
@@ -74,6 +74,7 @@
 
   function cacheDom() {
     const ids = [
+      "splash-screen",
       "btnSwitchMode", "switchModeIcon", "switchModeLabel", "modeSubtitle", "aiStatusBadge",
       "selectKegiatan", "selectKelas", "btnInfo", "qrReaderContainer", "faceVideo", "faceOverlay",
       "idlePlaceholder", "qrIdleGraphic", "faceIdleGraphic", "cameraSelect", "btnToggleScan",
@@ -92,6 +93,14 @@
     ids.forEach((id) => {
       el[id] = document.getElementById(id);
     });
+  }
+
+  function hideSplashScreen() {
+    const splash = el["splash-screen"];
+    if (!splash) return;
+    setTimeout(() => {
+      splash.classList.add("hide");
+    }, 900);
   }
 
   function todayIso() {
@@ -133,22 +142,34 @@
     return sanitizeSheetName(`TOTAL${compact || "Kegiatan"}`, "TOTALKegiatan");
   }
 
-  function getStudentFotoUrl(student) {
+  function getStudentFotoCandidates(student) {
     const nisn = String(student?.nisn || "").trim();
-    const kelas = String(student?.kelas || "").trim();
+    const kelas = String(student?.kelas || "").trim().toUpperCase();
     if (!nisn || !FOTO_CONFIG.kelasBinaan.has(kelas)) {
-      return FOTO_CONFIG.fallback;
+      return [FOTO_CONFIG.fallback];
     }
-    return `${FOTO_CONFIG.folder}/${nisn}.jpg`;
+    return [
+      `${FOTO_CONFIG.folder}/${nisn}.jpg`,
+      `${FOTO_CONFIG.folder}/${nisn}.png`,
+      FOTO_CONFIG.fallback
+    ];
   }
 
   function showToast(student, statusText, metode) {
-    const url = getStudentFotoUrl(student);
+    const candidates = getStudentFotoCandidates(student);
+    let idx = 0;
+
     el.notifFoto.onerror = () => {
-      el.notifFoto.onerror = null;
-      el.notifFoto.src = FOTO_CONFIG.fallback;
+      idx += 1;
+      if (idx < candidates.length) {
+        el.notifFoto.src = candidates[idx];
+      } else {
+        el.notifFoto.onerror = null;
+        el.notifFoto.src = FOTO_CONFIG.fallback;
+      }
     };
-    el.notifFoto.src = url;
+
+    el.notifFoto.src = candidates[0];
     el.notifNama.textContent = student?.nama || student?.nisn || "Siswa";
     el.notifMeta.textContent = `${student?.kelas || "-"} • ${statusText} (${metode})`;
     el.popupNotif.classList.remove("hidden");
@@ -514,10 +535,36 @@
     if (id === "modalBelum") renderBelumList();
     if (id === "modalRekap") renderRekapList();
     if (id === "modalManual") renderManualRows();
+    if (id === "modalData") renderEditDataList();
   }
 
   function closeModal(id) {
     if (el[id]) el[id].classList.add("hidden");
+  }
+
+  function renderEditDataList() {
+    const kelas = el.editDataKelasSelect.value;
+    if (!kelas) {
+      el.editDataList.innerHTML = `<p class="empty-note">Pilih kelas terlebih dahulu.</p>`;
+      return;
+    }
+    const list = state.master.filter((s) => s.kelas === kelas);
+    if (!list.length) {
+      el.editDataList.innerHTML = `<p class="empty-note">Tidak ada siswa di kelas ${kelas}.</p>`;
+      return;
+    }
+    el.editDataList.innerHTML = list
+      .map(
+        (s) => `
+        <div class="panel-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+          <div>
+            <strong>${s.nama}</strong><br/>
+            <small>${s.nisn} • ${s.kelas}</small>
+          </div>
+          <button type="button" class="btn-red" data-del-nisn="${s.nisn}">Hapus</button>
+        </div>`
+      )
+      .join("");
   }
 
   function renderBelumList() {
@@ -814,7 +861,7 @@
     el.btnInfo.addEventListener("click", () => {
       alert(
         "Switch pojok kiri atas pindah QR ↔ Face-ID (kamera otomatis mati saat pindah).\n" +
-        "Foto repo khusus kelas binaan (XII B2 & XII C2); kelas lain pakai gambar abu-abu."
+        "Foto repo khusus kelas binaan (XII B2); kelas lain pakai gambar abu-abu."
       );
     });
 
@@ -848,6 +895,19 @@
       if (!btn) return;
       recordAttendance(btn.dataset.markHadir, "HADIR", null, "MANUAL");
       renderBelumList();
+    });
+
+    el.editDataKelasSelect.addEventListener("change", renderEditDataList);
+    el.editDataList.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-del-nisn]");
+      if (!btn) return;
+      const nisn = btn.dataset.delNisn;
+      if (!confirm(`Hapus siswa dengan NISN ${nisn}?`)) return;
+      state.master = state.master.filter((s) => String(s.nisn) !== String(nisn));
+      saveJson(STORAGE_KEYS.MASTER, state.master);
+      populateClassSelects();
+      renderEditDataList();
+      refreshCounters();
     });
 
     el.rekapKelasFilter.addEventListener("change", renderRekapList);
@@ -908,6 +968,7 @@
       el.addSiswaNama.value = "";
       el.addSiswaKelas.value = "";
       populateClassSelects();
+      renderEditDataList();
       refreshCounters();
     });
 
@@ -968,6 +1029,8 @@
       location.reload();
     });
   }
+
+  window.addEventListener("load", hideSplashScreen);
 
   document.addEventListener("DOMContentLoaded", async () => {
     cacheDom();
