@@ -30,6 +30,30 @@ html, body {
   display: none !important;
 }
 
+/* Splash Screen penuh layar saat buka PWA */
+#splash-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 99999;
+  background: #0b1f14;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 0.35s ease, visibility 0.35s ease;
+}
+
+#splash-screen img {
+  width: 100vw;
+  height: 100vh;
+  object-fit: cover;
+}
+
+#splash-screen.hide {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
 /* Shell utama pas 1 layar HP */
 .app-shell {
   min-height: calc(100vh - 68px);
